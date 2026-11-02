@@ -544,6 +544,9 @@ int RunSelf(std::initializer_list<std::string> args, bool below_normal = false) 
 int RebuildOneDir(const fs::path& dir) {
     auto header = ReadFile(dir / "profile.bin");
     if (header.size() != HeaderWords * 4 + sizeof(Shader::Profile)) {
+        // Not silent: a truncated or missing profile.bin used to just fail the child.
+        std::fprintf(stderr, "Shader cache %s: missing or invalid profile.bin (expected %zu bytes, got %zu)\n",
+                     dir.string().c_str(), HeaderWords * 4 + sizeof(Shader::Profile), header.size());
         return 1;
     }
     Shader::Profile profile{};
@@ -624,6 +627,8 @@ int ExportRecipes(const char* cache_dir, const char* game_dir, const char* out_p
     game.Load(game_dir, nullptr);
     std::printf("Shader recipes: %zu programs in the game's files\n", game.Count());
     if (game.Count() == 0) {
+        // A mistyped folder used to give up with no word about where it looked.
+        std::fprintf(stderr, "Shader recipes: no shader programs found in '%s' (checked dvdroot_ps4/shader, shader and eboot.bin)\n", game_dir);
         return 1;
     }
     std::map<u64, std::map<u64, BbShaderCapture::Input>> records;
@@ -748,10 +753,20 @@ int ExportRecipes(const char* cache_dir, const char* game_dir, const char* out_p
 
 namespace {
 
+/// Why a cache's profile.bin is unusable (the import says so instead of returning 0 silently).
+enum class CacheProfileProblem { None, Invalid, Version };
+
 /// The device profile a cache directory was written for (profile.bin) and its versions.
-bool ReadCacheProfile(const fs::path& dir, Shader::Profile& profile) {
+bool ReadCacheProfile(const fs::path& dir, Shader::Profile& profile,
+                      CacheProfileProblem* problem = nullptr) {
+    if (problem) {
+        *problem = CacheProfileProblem::None;
+    }
     const auto header = ReadFile(dir / "profile.bin");
     if (header.size() != HeaderWords * 4 + sizeof(Shader::Profile)) {
+        if (problem) {
+            *problem = CacheProfileProblem::Invalid;
+        }
         return false;
     }
     u32 versions[HeaderWords];
@@ -760,6 +775,9 @@ bool ReadCacheProfile(const fs::path& dir, Shader::Profile& profile) {
         versions[1] != Vulkan::PipelineStore::ShaderBinaryVersion ||
         versions[2] != Vulkan::PipelineStore::ShaderMetaVersion ||
         versions[3] != Vulkan::PipelineStore::PipelineKeyVersion) {
+        if (problem) {
+            *problem = CacheProfileProblem::Version;
+        }
         return false;
     }
     std::memcpy(&profile, header.data() + HeaderWords * 4, sizeof(profile));
@@ -1181,8 +1199,20 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
         return 0; // the last import is still to be merged (the pipeline cache does it)
     }
     Shader::Profile profile{};
-    if (!ReadCacheProfile(dir, profile)) {
-        return 0;
+    CacheProfileProblem problem = CacheProfileProblem::None;
+    if (!ReadCacheProfile(dir, profile, &problem)) {
+        // Used to return 0 (success) with nothing said: a corrupt profile.bin or a build's other
+        // versions looked like an import that did nothing. Based on SrShadowy/bloodborne_pc@49250fe.
+        if (problem == CacheProfileProblem::Version) {
+            std::fprintf(stderr, "Shader recipes: version mismatch in %s/profile.bin (expected binary %u, meta %u, key %u)\n",
+                         dir.string().c_str(), Vulkan::PipelineStore::ShaderBinaryVersion,
+                         Vulkan::PipelineStore::ShaderMetaVersion,
+                         Vulkan::PipelineStore::PipelineKeyVersion);
+        } else {
+            std::fprintf(stderr, "Shader recipes: missing or invalid profile.bin in %s\n",
+                         dir.string().c_str());
+        }
+        return 1;
     }
     // The cache of an older build, its metadata and pipeline keys kept by BlobStore::Clear: added
     // to the pack where an input gives each permutation (MergeMetas, as for another player's

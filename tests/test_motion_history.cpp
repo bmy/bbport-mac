@@ -3,7 +3,9 @@
 // Standalone CPU regression checks: no game, Vulkan device or window required.
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include "gpu/upscale/motion_history.h"
 
 using namespace Vulkan::Motion;
@@ -148,5 +150,39 @@ int main() {
     assert(JitterPhases(960, 1920) == 32);
     assert(JitterPhases(640, 1920) == 72);
     assert(JitterPhases(0, 1920) == 8);
-    std::puts("Motion history: PASS (ranges, restart, offsets, matching, instances, anchors, capacity, gating, index cache, jitter)");
+
+    // FSR mip bias: log2(render / output) - 1 (AMD's table), never positive; offset 0 is the
+    // plain ratio.
+    const auto about = [](float a, float b) { return std::abs(a - b) < 0.01f; };
+    assert(about(UpscalerMipBias(2560, 3840, -1.0f), -1.58f));
+    assert(about(UpscalerMipBias(2258, 3840, -1.0f), -1.77f));
+    assert(about(UpscalerMipBias(1920, 3840, -1.0f), -2.0f));
+    assert(about(UpscalerMipBias(1280, 3840, -1.0f), -2.58f));
+    assert(about(UpscalerMipBias(1920, 1920, -1.0f), -1.0f));
+    assert(UpscalerMipBias(1920, 1920, 0.0f) == 0.0f && UpscalerMipBias(0, 1920, -1.0f) == 0.0f);
+    assert(about(UpscalerMipBias(960, 1920, 0.0f), -1.0f));
+
+    // Camera cuts: view-to-world rows, forward in column 2, position in column 3.
+    const std::array<float, 12> camera{1, 0, 0, 10, 0, 1, 0, 2, 0, 0, 1, 5};
+    std::array<float, 12> walked = camera;
+    walked[3] += 0.2f; // a step of a running character
+    std::array<float, 12> turned = camera; // 30 degrees about y
+    turned[0] = turned[10] = std::cos(0.5236f);
+    turned[2] = std::sin(0.5236f);
+    turned[8] = -std::sin(0.5236f);
+    std::array<float, 12> jumped = camera;
+    jumped[11] += 12.0f;
+    std::array<float, 12> broken = camera;
+    broken[7] = std::numeric_limits<float>::quiet_NaN();
+    assert(MeasureCameraStep(camera, camera).moved == 0.0f &&
+           MeasureCameraStep(camera, camera).turned == 0.0f);
+    assert(!IsCameraCut(MeasureCameraStep(camera, walked), 2.0f, 45.0f));
+    assert(about(MeasureCameraStep(camera, turned).turned, 30.0f));
+    assert(!IsCameraCut(MeasureCameraStep(camera, turned), 2.0f, 45.0f));
+    assert(IsCameraCut(MeasureCameraStep(camera, turned), 2.0f, 20.0f));
+    assert(IsCameraCut(MeasureCameraStep(camera, jumped), 2.0f, 45.0f));
+    assert(IsCameraCut(MeasureCameraStep(camera, broken), 2.0f, 45.0f));
+
+    std::puts("Motion history: PASS (ranges, restart, offsets, matching, instances, anchors, capacity, gating, index cache, jitter, "
+              "mip bias, camera cuts)");
 }

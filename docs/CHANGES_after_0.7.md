@@ -167,6 +167,63 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
   level). A permutation the game translated first is adopted under the game's own number, its
   saved input renumbered with it, and a request left by a finished import is cleared.
 
+- **Layer render-target bytes in VRAM** (ported from `CharlExMachina/pera-bloodborne@d005b1e4` by
+  Carlos Eduardo Pérez Villanueva): bytes lying whole in images the GPU wrote and nothing changed
+  since count as known data, so a frame-sized buffer the game writes over the tail of a render
+  target no longer resolves mixed and goes in place for good. A written mixed range is also
+  demoted once before it goes dynamic. `BB_LAYER_IMAGE_BYTES=1` and
+  `BB_LAYER_MIXED_SECOND_CHANCE=1` enable them (off until A/B).
+- **FSR scene mip bias** (from `CharlExMachina/pera-bloodborne@e40711cd` by Carlos Eduardo Pérez
+  Villanueva): `log2(render / output) - 1` for FSR 3.1, FSR 4 and FSR 4.1.1, Native AA included,
+  as AMD's integration guides say; DLSS keeps the plain ratio, TAA, FSR 1 and no upscaler keep 0.
+  `BB_SCENE_MIP_BIAS_OFFSET=<offset>` replaces the -1 (0 restores the previous bias).
+- **Upscaler history reset on camera cuts** (from `CharlExMachina/pera-bloodborne@b5d7ae51` by
+  Carlos Eduardo Pérez Villanueva): a camera move of more than 2 view units or a turn of more than
+  45 degrees in one frame is a cut; the upscaler starts the next frame without history instead of
+  blending the previous shot into it. `BB_CAMERA_CUT=<distance>,<degrees>`, `=0` off.
+- **The press that closes the overlay stays out of the game** (from
+  `bloodborne-mac/bloodborne-runtime@a4a82dc` by Pablo Souza): buttons held when the settings menu
+  or the text dialog lets go of the input are masked until released, so Cross/Enter no longer
+  reaches the game as a new press (the character's name field opened the keyboard again).
+- **Round stick dead zone** (idea from `ayozetr/bloodborne_linux@a0f120f5` by ayozetr and Awaken;
+  their repository is GPL-3.0, the code is not copied but reimplemented here): the stick's length,
+  not each axis, is held to the dead zone and mapped from its edge keeping the direction.
+  `BB_PAD_DEADZONE_RADIAL=0` restores the per-axis dead zone.
+- **`bb-probe` CLI and shader recipe diagnostics** (from `SrShadowy/bloodborne_pc@49250fe` by
+  SrShadowy): `--help`, the argument count of every command checked instead of falling through to
+  the game path; a missing or corrupt `profile.bin` and a version mismatch are reported instead
+  of a silent 0; shader archives are found in `dvdroot_ps4/shader`, `shader/` or the given folder
+  itself and `eboot.bin` up to two levels up; `run.sh` also looks for `shader_recipes.bin` in
+  `dist/`.
+
+## Русский
+
+- **Байты render-target в VRAM** (перенос из `CharlExMachina/pera-bloodborne@d005b1e4`, Carlos
+  Eduardo Pérez Villanueva): байты, целиком лежащие в записанных GPU изображениях, считаются
+  известными, и буфер кадрового размера поверх хвоста render-target больше не уходит в system
+  memory навсегда. Смешанный записанный диапазон один раз демотируется перед dynamic.
+  `BB_LAYER_IMAGE_BYTES=1` и `BB_LAYER_MIXED_SECOND_CHANCE=1` (по умолчанию выключены до A/B).
+- **Mip bias сцены для FSR** (из `CharlExMachina/pera-bloodborne@e40711cd`): `log2(render /
+  output) - 1` для FSR 3.1, FSR 4 и FSR 4.1.1, включая Native AA, по гайдам AMD; DLSS
+  сохраняет простое отношение, TAA, FSR 1 и без апскейлера — 0.
+  `BB_SCENE_MIP_BIAS_OFFSET=<offset>` заменяет -1 (0 возвращает прежний bias).
+- **Сброс истории апскейлера на склейке камеры** (из `CharlExMachina/pera-bloodborne@b5d7ae51`):
+  сдвиг камеры больше 2 единиц вида или поворот больше 45 градусов за кадр считается склейкой;
+  следующий кадр начинается без истории, а не смешивается с прошлым планом.
+  `BB_CAMERA_CUT=<distance>,<degrees>`, `=0` выключает.
+- **Нажатие, закрывающее оверлей, не уходит в игру** (из
+  `bloodborne-mac/bloodborne-runtime@a4a82dc`, Pablo Souza): кнопки, удерживаемые в момент
+  возврата ввода, маскируются до отпускания — Cross/Enter больше не открывает заново ввод имени.
+- **Круглая мёртвая зона стика** (идея из `ayozetr/bloodborne_linux@a0f120f5`, ayozetr и Awaken;
+  репозиторий GPL-3.0, код не копировался, реализация своя): мёртвая зона берётся по длине
+  стика, а не по каждой оси, с сохранением направления. `BB_PAD_DEADZONE_RADIAL=0` возвращает
+  покомпонентную зону.
+- **CLI `bb-probe` и диагностика shader recipes** (из `SrShadowy/bloodborne_pc@49250fe`):
+  `--help`, проверка числа аргументов каждой команды вместо проваливания в запуск игры; битый
+  `profile.bin` и несовпадение версий сообщаются, а не молчаливый 0; шейдерные архивы ищутся в
+  `dvdroot_ps4/shader`, `shader/` или самой папке, `eboot.bin` — до двух уровней выше; `run.sh`
+  ищет `shader_recipes.bin` и в `dist/`.
+
 Co-authors for the next release commit:
 
 ```

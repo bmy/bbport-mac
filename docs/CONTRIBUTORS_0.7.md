@@ -76,6 +76,16 @@ Not merged (open on GitHub, to decide): #167 / #223 AndiMajore (old renderer), #
 Closed after 0.7: #364, #127, #138, #6, #8, #24 (done otherwise), #226 (0.51 only), #50.
 Taken after 0.7 for the next release: #156 AyrtonSanabio, #165 AndiMajore (docs/CHANGES_after_0.7.md).
 
+Fork code and ideas taken for the next release, all GPL-2.0-or-later except the noted idea
+(details and source commits in docs/CHANGES_after_0.7.md):
+
+| Source | Authors | What |
+|---|---|---|
+| CharlExMachina/pera-bloodborne `d005b1e4`, `e40711cd`, `b5d7ae51` | Carlos Eduardo Pérez Villanueva | layer render-target bytes counted as known in VRAM, FSR scene mip bias, upscaler history reset on camera cuts |
+| bloodborne-mac/bloodborne-runtime `a4a82dc` | Pablo Souza | the press that closes the overlay stays out of the game until released |
+| SrShadowy/bloodborne_pc `49250fe` | SrShadowy | `bb-probe --help`/argument checks, shader recipe discovery and diagnostics |
+| ayozetr/bloodborne_linux `a0f120f5` (GPL-3.0: the idea only, reimplemented) | ayozetr, Awaken | round stick dead zone |
+
 ```
 Co-authored-by: Qiming-Liu <68600416+Qiming-Liu@users.noreply.github.com>
 Co-authored-by: AndiMajore <18685571+AndiMajore@users.noreply.github.com>
@@ -109,6 +119,8 @@ Co-authored-by: noelmiller <4983138+noelmiller@users.noreply.github.com>
 Co-authored-by: AyrtonSanabio <142481010+AyrtonSanabio@users.noreply.github.com>
 Co-authored-by: Supermedo <28518750+Supermedo@users.noreply.github.com>
 Co-authored-by: Awaken <93601997+Awakenchan@users.noreply.github.com>
+Co-authored-by: Carlos Eduardo Pérez Villanueva <carlos@perezvill.com>
+Co-authored-by: Pablo Souza <30412188+PabloVSouza@users.noreply.github.com>
 ```
 
 guutol and Teefpyre: their GitHub noreply addresses (ids from the GitHub API). redditor69 has no

@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (86)
+## Settings (87)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -73,6 +73,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_P2P_PORT` | =N: the UDP port for P2P online traffic (default 3658, 0: any) |
 | `BB_PAD_DEADZONE` | =N (default 5): stick inner dead zone |
 | `BB_PAD_DEADZONE_OUTER` | =N (default 127): stick outer limit |
+| `BB_PAD_DEADZONE_RADIAL` | =0: stick dead zone per axis instead of round |
 | `BB_PAD_MOTION` | =0 / 1: motion sensor emulation (over bbport.ini pad_motion) |
 | `BB_PATCHES` | =name,...: extra patches by name (patches.py) |
 | `BB_PROCESS_PRIORITY` | =normal / above / high: process priority on Windows (default above) |
@@ -100,7 +101,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (239)
+## Tuning (243)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -117,6 +118,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_BDA_DEDICATED_MB` | =N: buffers with GPU addresses get dedicated memory from N MiB |
 | `BB_BIND_MEMO` | =0: every resource binding takes the full path (no memo) |
 | `BB_BREADCRUMBS` | =0: no GPU breadcrumbs (what the GPU was drawing at a hang) |
+| `BB_CAMERA_CUT` | =<distance>,<degrees> (default 2,45): camera jump that resets upscaler history; 0: off |
 | `BB_CHUNK_TEXTURES` | =0: texture data copied instead of read in place from guest memory chunks |
 | `BB_CHUNK_UPLOADS` | =0: uploads through CPU staging instead of binding guest memory in place |
 | `BB_COMMIT_IMPORT_LOCKED` | =1: guest memory commits import under the lock |
@@ -227,9 +229,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_LAYER_CPU_MARK_SECONDS` | =N (default 5, 0: until handed out): CPU marks of layer blocks expire after N seconds |
 | `BB_LAYER_DOMAINS` | =0: mirrors not per game allocation |
 | `BB_LAYER_GPU_WRITES` | =0 / 1 / 2: where GPU writes may land in VRAM copies (0 nowhere, 1 default) |
+| `BB_LAYER_IMAGE_BYTES` | =1: bytes whole in images the GPU wrote count as known (render targets) |
 | `BB_LAYER_MIRROR_FLOOR_PERCENT` | =N (max 90): VRAM budget share kept for mirrors |
 | `BB_LAYER_MIRROR_GROWTH_MB` | =N (default 64, 0 none): room a growing mirror gets |
 | `BB_LAYER_MIRROR_HEADROOM_MB` | =N (0: the whole floor): mirror headroom |
+| `BB_LAYER_MIXED_SECOND_CHANCE` | =1: a written mixed range is demoted once before it goes dynamic |
 | `BB_LAYER_READ_TRAPS` | =1: data the GPU wrote into a VRAM copy only is trapped for CPU reads |
 | `BB_LAYER_RELOAD_RESET` | =0: blocks reloaded in place keep their state, as before |
 | `BB_LAYER_STITCH` | =0: bindings across heap pieces from the arena, as before (exploding vertices) |
@@ -297,6 +301,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_RESOLVE_WORKERS` | =N (0-4): threads that check and copy draw resources (stage 2) |
 | `BB_RING_DEDUP` | =0 / =1: force off / on (default: off on integrated GPUs, on discrete): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
+| `BB_SCENE_MIP_BIAS_OFFSET` | =offset (default -1): FSR scene mip bias offset, 0: the ratio alone |
 | `BB_SCENE_STENCIL_ZERO` | =0: no depth proxies where stencil export is missing, the scene stays native |
 | `BB_SCENE_UPSIZE` | =0: a scene larger than native drawn at the native size |
 | `BB_SCENE_WITHOUT_UI` | =0: cinematics without a UI pass are not finished as scenes |

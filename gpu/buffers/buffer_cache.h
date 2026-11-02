@@ -295,6 +295,11 @@ public:
     static int LayerGpuWritesMode();
     bool LayerGpuWriteToVram(VAddr address, u64 size);
     bool LayerInImage(VAddr address, u64 size);
+    /// [start, end) lies whole in images the GPU wrote and nothing changed since: the GPU's data
+    /// (render targets aliased in the game's memory pools), known like GPU-written bytes.
+    /// Based on CharlExMachina/pera-bloodborne@d005b1e4 by Carlos Eduardo Pérez Villanueva
+    /// (GPL-2.0-or-later), own option default off until A/B.
+    bool LayerImageBytes(VAddr start, VAddr end);
     /// A paged binding (Shader::IsPagedBuffer): the record its shader reads ({address, size,
     /// trash address}, see EmitContext::PagedPointer), with page table entries for the range.
     std::pair<const Buffer*, u64> LayerPagedRecord(VAddr address, u64 size, bool is_written);

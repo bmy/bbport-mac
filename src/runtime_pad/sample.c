@@ -75,8 +75,13 @@ static void sample_host(PadData *d) {
         cal_load();
         cal_sample(raw);
         uint8_t *axis_out[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
-        for (int i=0;i<4;++i)
-            *axis_out[i]=stick_axis(i,raw[i]); /* center 0 until the neutral is known */
+        if (pad_deadzone_radial) {
+            stick_round(stick_travel(0,raw[0]),stick_travel(1,raw[1]),&d->left_x,&d->left_y);
+            stick_round(stick_travel(2,raw[2]),stick_travel(3,raw[3]),&d->right_x,&d->right_y);
+        } else {
+            for (int i=0;i<4;++i)
+                *axis_out[i]=stick_axis(i,raw[i]); /* center 0 until the neutral is known */
+        }
         if (SDL_GetNumGamepadTouchpads(g)>0) {
             const int fingers=SDL_GetNumGamepadTouchpadFingers(g,0);
             for (int finger=0;finger<fingers && d->touch_count<2;++finger) {
@@ -369,9 +374,23 @@ static void replay_end_tick(void) {  /* BB_PAD_REPLAY_END=quit[:hold_s]: quit th
     SDL_Event quit={0}; quit.type=SDL_EVENT_QUIT; SDL_PushEvent(&quit);
     puts("Runtime: pad replay end: quit requested");
 }
+/* The press that closes the menu or the text dialog (Done on the on-screen keyboard, Enter, Cross,
+ * a click) is still held when the game gets its input back: it would reach the game as a new
+ * press, which on the character's name field opens the keyboard again. Buttons held when the
+ * overlay lets go stay out of the game until they are released.
+ * Based on bloodborne-mac/bloodborne-runtime@a4a82dc by Pablo Souza (GPL-2.0-or-later). */
+static int overlay_had_input;
+static uint32_t held_from_overlay;
+static void release_overlay_presses(PadData *d) {
+    if (overlay_had_input) { held_from_overlay=d->buttons; overlay_had_input=0; }
+    held_from_overlay&=d->buttons;
+    d->buttons&=~held_from_overlay;
+    if (held_from_overlay & BTN_L2) d->l2=0;
+    if (held_from_overlay & BTN_R2) d->r2=0;
+}
 static void sample(PadData *d) {
     sample_host(d);
-    if (bbgpu_overlay_captures_input()) return;
+    if (bbgpu_overlay_captures_input()) { overlay_had_input=1; return; }
     pad_autostart();
     record_sample(d);
     read_inject();
@@ -393,5 +412,6 @@ static void sample(PadData *d) {
     /* Game modules (a menu pointer's presses). */
     const uint8_t sticks[4]={d->left_x,d->left_y,d->right_x,d->right_y};
     bbgpu_filter_pad(&d->buttons,sticks);
+    release_overlay_presses(d);
     touch_ids(d);
 }

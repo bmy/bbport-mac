@@ -97,21 +97,6 @@ public:
     u32 ApiVersion() const {
         return properties.apiVersion;
     }
-    /// AMD GCN 3/4 (GFX8: Polaris, Tonga, Fiji, Carrizo, Stoney): RADV puts the chip in the device
-    /// name ("... (RADV POLARIS10)"). The proprietary and PAL drivers name the card only.
-    bool IsAmdGfx8() const {
-        if (properties.vendorID != 0x1002) {
-            return false;
-        }
-        const std::string_view name{properties.deviceName.data()};
-        for (const std::string_view chip :
-             {"POLARIS", "TONGA", "FIJI", "ICELAND", "CARRIZO", "STONEY", "VEGAM"}) {
-            if (name.find(chip) != std::string_view::npos) {
-                return true;
-            }
-        }
-        return false;
-    }
     /// Unified memory: the GPU shares the system's memory (integrated GPUs, Steam Deck, ARM
     /// handhelds, Apple silicon). The game's memory is then read in place, without VRAM mirrors
     /// (docs/unified_memory.md). BB_UNIFIED_MEMORY=1/0 overrides the device type (a driver that

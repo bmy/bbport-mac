@@ -2,6 +2,10 @@
 
 Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborne_pc/releases/tag/0.7), for the next release.
 
+- **End-of-pipe labels written by the CPU by default**: the 2026-11-02 A/B found no gain from
+  GPU-written labels (PC within the 1 % run-to-run noise, Deck median +0.9 % in noise), and they
+  are the suspected cause of the heap corruption in #32; the CPU now writes them after the GPU.
+  `BB_GPU_LABELS=1` restores the GPU path (`BB_GPU_LABELS_PORTABLE=1` forces portable updates).
 - **Buffer-cache guards** (from SrShadowy/bloodborne_pc `d390bb2` by SrShadowy): a zero-size
   binding no longer wraps `device_addr + size - 1` and reads past the arena page table; a binding
   over more than two 4 GiB pages or past the table logs (rate-limited) and takes the stream-buffer fallback
@@ -198,6 +202,10 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
 
 ## Русский
 
+- **Метки конца конвейера по умолчанию пишет процессор**: A/B 2026-11-02 не нашёл выигрыша от
+  GPU-меток (ПК в пределах 1 % шума между прогонами, Deck медиана +0,9 % в шуме), а также они —
+  предполагаемая причина порчи кучи в #32; теперь метку после GPU пишет процессор.
+  `BB_GPU_LABELS=1` возвращает путь GPU (`BB_GPU_LABELS_PORTABLE=1` — переносимые обновления).
 - **Байты render-target в VRAM** (перенос из `CharlExMachina/pera-bloodborne@d005b1e4`, Carlos
   Eduardo Pérez Villanueva): байты, целиком лежащие в записанных GPU изображениях, считаются
   известными, и буфер кадрового размера поверх хвоста render-target больше не уходит в system

@@ -174,7 +174,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GC_SMALL_MARKS` | =P,C: pressure and critical marks in percent on small cards |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
-| `BB_GPU_LABELS` | =1 / 0: GPU-written labels on / off (default off on AMD GFX8) |
+| `BB_GPU_LABELS` | =1: GPU-written labels (default off: no gain in the 2026-11-02 A/B, suspected #32) |
 | `BB_GPU_LABELS_PORTABLE` | =1: portable GPU label writes |
 | `BB_GPU_SPIN_US` | =N: microseconds the GPU thread spins before sleeping (default 200 with 12+ threads) |
 | `BB_GPU_TIMESTAMPS` | =0: timestamps written by the CPU instead of the GPU |

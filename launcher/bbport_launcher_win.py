@@ -13,6 +13,7 @@ Frozen with PyInstaller (packaging/windows/package.sh) into Bloodborne.exe; `Blo
 the idea of a frozen Tkinter launcher follow Supermedo's Windows port (github.com/Supermedo/
 bloodborne_pc, GPL-2.0), written anew for this tree.
 """
+import locale
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ FROZEN = getattr(sys, 'frozen', False)
 PACKAGE_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PACKAGE_DIR))
 sys.path.insert(0, str(PACKAGE_DIR / 'scripts'))
+import game_files
 DATA_DIR = Path(os.environ.get('BB_DATA_DIR', PACKAGE_DIR))
 CONFIG_DIR = Path(os.environ.get('APPDATA', Path.home())) / 'bbport-launcher'
 CONFIG_FILE = CONFIG_DIR / 'settings.json'
@@ -69,6 +71,7 @@ MODEL_LOD = [('Как в игре', '0'), ('Максимальная (-2)', '-2'
 
 DEFAULTS = {
     'game_dir': '',
+    'update_dir': '',
     'user_dir': '',
     'language': '8',
     'fullscreen': False,
@@ -130,17 +133,31 @@ def write_ini(changes):
     INI_FILE.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
+def update_dir(s):
+    """The chosen update folder, or <game>-UPDATE beside the game folder (empty setting)."""
+    if s.get('update_dir'):
+        return Path(s['update_dir']).expanduser()
+    return game_files.update_dir(Path(s['game_dir']), env={})
+
+
 def game_environment(s):
     """Environment for run.py from the launcher settings (game_environment of the Linux one)."""
     env = dict(os.environ)
     env['BB_DATA_DIR'] = str(DATA_DIR)
     env['BB_GAME_DIR'] = s['game_dir']
+    if s.get('update_dir'):
+        env['BB_UPDATE_DIR'] = str(Path(s['update_dir']).expanduser())
+    else:
+        env.pop('BB_UPDATE_DIR', None)
     if s.get('user_dir'):
         env['BB_USER_DIR'] = s['user_dir']
     env['BB_LANGUAGE'] = s['language']
     # The new launcher's language (Bloodborne.exe, WPF) is the port menu's too.
     # The port's in-game menu has Russian and English: the other launcher languages get English.
-    env['BB_MENU_LANGUAGE'] = 'ru' if (s.get('ui_language') or 'ru') == 'ru' else 'en'
+    # No choice saved (settings made without the launcher window): the system's language, as the
+    # launcher picks its own, not Russian for everybody.
+    ui_language = s.get('ui_language') or (locale.getlocale()[0] or '')
+    env['BB_MENU_LANGUAGE'] = 'ru' if ui_language.lower().startswith('ru') else 'en'
     env['BB_FULLSCREEN'] = '1' if s['fullscreen'] else '0'
     env['BB_PRESENT_MODE'] = s['present_mode']
     # The monitor (its name, or number) and the controller (SDL GUID) the launcher chose.
@@ -260,9 +277,16 @@ def main_window():
         filedialog.askdirectory(title='Папка игры (с eboot.bin)') or game_var.get())).pack(side='left', padx=4)
     row(game, 0, 'Папка игры (CUSA03173, с eboot.bin)', folder)
     variables['game_dir'] = ('s', game_var.get)
-    combo(game, 1, 'Язык игры', LANGUAGES, settings['language'], 'language', 's')
-    check(game, 2, 'Пропускать выбор «онлайн / оффлайн»', settings['skip_network_choice'], 'skip_network_choice', 's')
-    entry(game, 3, 'Папка сохранений (пусто: user рядом с игрой)', settings['user_dir'], 'user_dir', 's')
+    update_var = tk.StringVar(value=settings.get('update_dir', ''))
+    update_folder = ttk.Frame(game)
+    ttk.Entry(update_folder, textvariable=update_var).pack(side='left', fill='x', expand=True)
+    ttk.Button(update_folder, text='Выбрать…', command=lambda: update_var.set(
+        filedialog.askdirectory(title='Папка обновления (1.09)') or update_var.get())).pack(side='left', padx=4)
+    row(game, 1, 'Папка обновления (пусто: автопоиск)', update_folder)
+    variables['update_dir'] = ('s', update_var.get)
+    combo(game, 2, 'Язык игры', LANGUAGES, settings['language'], 'language', 's')
+    check(game, 3, 'Пропускать выбор «онлайн / оффлайн»', settings['skip_network_choice'], 'skip_network_choice', 's')
+    entry(game, 4, 'Папка сохранений (пусто: user рядом с игрой)', settings['user_dir'], 'user_dir', 's')
 
     # Graphics
     gfx = ttk.Frame(notebook)
@@ -344,8 +368,9 @@ def main_window():
 
     def start():
         collect()
-        if not (Path(settings['game_dir']) / 'eboot.bin').is_file():
-            messagebox.showerror('Bloodborne', 'В выбранной папке нет eboot.bin: выберите папку игры (CUSA03173).')
+        if not game_files.GameFiles(Path(settings['game_dir']), update=update_dir(settings)).is_file('eboot.bin'):
+            messagebox.showerror('Bloodborne', 'В выбранной папке и её обновлении нет eboot.bin: '
+                                               'выберите папку игры (CUSA03173).')
             return
         play_button.configure(state='disabled')
 

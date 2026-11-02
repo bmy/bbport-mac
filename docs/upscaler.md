@@ -307,3 +307,24 @@ pass0_post, проходы модели 1..12 (за каждым `_post`, обн
 **Поправка к A/B выше («кадр упирается в CPU»).** Те замеры шли, пока 12 зависших процессов
 shadPS4 занимали по ядру. На свободной системе: «host copies» 1.6%, ожидание GPU ~41% — кадр
 упирается в GPU, так что async compute для FSR снова имеет смысл.
+
+## 2026-11-01: модели FSR 4.1.2 из DLL FSR SDK 2.4 (#408, PR #411)
+
+DLL 4.1.2 (например, 4.1.2.4555) на RDNA2 не запрашивает модели у `amdxcffx64.dll`, а считает
+своим INT8-вариантом — поэтому старый путь «upscaler DLL 4.1.x + драйверный `amdxcffx64.dll`» с
+ней не работает. Но та же DLL из AMD FSR SDK 2.4 содержит все четыре провайдера сама (FSR4,
+FSR4_Int8, FSR4_Int8_Navi2, FSR4Lite_Int8). `driver_model.py info` находит их по RTTI, а
+`build_assets.sh` в форме `BB_FSR412=1` (кнопка «Модели FSR 4.1.2…» в лаунчере) патчит копию
+этой upscaler-DLL и записывает `navi2`/`lite` без драйвера. Прежний путь остаётся: upscaler DLL
+**4.1.1.2740** вместе с `amdxcffx64.dll` (Adrenalin 26.10.1+) — тогда патчится драйверная DLL.
+Предупреждение `dll_info.py` (и текст ошибки `extract.py`) про «4.1.2 не спрашивает драйвер»
+относится к старому пути, но теперь подсказывает и новый: собрать модели из самой DLL FSR SDK 2.4.
+
+    BB_FSR412=1 bash tools/fsr4cap/build_assets.sh <amd_fidelityfx_upscaler_dx12.dll 4.1.2>
+    bash tools/fsr4cap/build_assets.sh <amdxcffx64.dll> <amd_fidelityfx_upscaler_dx12.dll 4.1.1.2740>
+
+`capture_all.sh` и Windows-рекордер сохраняют строку `provider:` из записи, `extract.py` пишет
+версию в файл `version` каждого набора, а `fsr411.cpp` читает её: лог, строка FPS и меню
+показывают «FSR 4.1.2». Наборы без `version`, собранные раньше, подписываются по модели:
+`navi2`/`lite` — 4.1.2, остальные — 4.1.1. Модели по-прежнему не входят в публичные сборки:
+только свои, из DLL AMD; `BB_PACKAGE_FSR411=1` — для личного AppImage.

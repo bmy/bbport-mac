@@ -136,6 +136,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         }
     }
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
+    if (!pipelined) {
+        // No recording thread: its register copy does not need the blocks, but the remembered
+        // selection does (PostDraw is never called on this path). If the draw pipe is turned on
+        // later, its first PostDraw starts from a full register copy.
+        pipeline_cache.NoteRegsSent(liverpool->pipe_dirty);
+        liverpool->pipe_dirty.Clear();
+        pipe_synced = false;
+    }
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
         const u32 state = prepared->state.load(std::memory_order_acquire);
@@ -997,7 +1005,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u16 instance_sgpr_offset) {
     // bbport: like direct draws, handed to the recording thread after the pipeline selection
     // (else the GPU thread waited here for a whole frame of queued draws).
-    const bool pipelined = UseDrawPipe() && FilterDrawPasses() &&
+    const bool draw_pipe_used = UseDrawPipe();
+    const bool pipelined = draw_pipe_used && FilterDrawPasses() &&
                            !BbToggle::Disabled(BbToggle::PipelinedIndirectDraws);
     if (!pipelined) {
         DrainDrawPipe();
@@ -1012,6 +1021,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .instance_sgpr_offset = instance_sgpr_offset,
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
+    if (!draw_pipe_used) {
+        // As in Draw: no PostDraw on this path, the remembered selection takes the blocks; a
+        // later turn-on starts from a full register copy.
+        pipeline_cache.NoteRegsSent(liverpool->pipe_dirty);
+        liverpool->pipe_dirty.Clear();
+        pipe_synced = false;
+    }
     if (!pipeline) {
         return;
     }

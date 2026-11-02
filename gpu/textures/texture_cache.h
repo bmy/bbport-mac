@@ -338,6 +338,9 @@ private:
 
     // Memory (texture_cache_memory.cpp).
     void DownloadImageMemory(ImageId image_id, bool sync);
+    /// The collector: whether the image holds GPU data its memory lacks (written back first).
+    /// `compare`: a maybe CPU-written one is checked against its bytes (else counted as such).
+    bool KeepsGpuData(const Image& image, bool compare);
     void GarbageCollectImages();
     void GarbageCollectSamplers();
     /// The collector's marks from `budget` (0: the startup budget).

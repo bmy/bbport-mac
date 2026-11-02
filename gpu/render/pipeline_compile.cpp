@@ -173,12 +173,31 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return pipeline;
         }
     }
+    // The previous draw's selection while it holds (pipeline_select_fast.cpp); BB_PIPELINE_MEMO=2
+    // makes the full one too and compares. Without dynamic vertex input the key is specialized on
+    // the vertex attributes' formats read through user data (the specialization check does not
+    // compare them), so there the full selection is used.
+    const bool remember = select_regs && !indirect && instance.IsVertexInputDynamicState();
     sel.draw_indirect_params = params;
+    const GraphicsPipeline* fast = remember ? TryRememberedSelection() : nullptr;
+    if (fast && RegsState::Mode() != 2) {
+        return fast;
+    }
     if (!RefreshGraphicsKey(sel)) {
+        if (fast) {
+            ++remembered_mismatches;
+        }
         return nullptr;
     }
     if (const auto found = graphics_pipelines.find(sel.graphics_key);
         found != graphics_pipelines.end()) {
+        if (fast && fast != found->second.get() && remembered_mismatches++ < 16) {
+            std::printf("Pipeline selection check: remembered %p, full selection %p\n",
+                        (const void*)fast, (const void*)found->second.get());
+        }
+        if (remember) {
+            RememberSelection(found->second.get());
+        }
         return found->second.get();
     }
     const bool skippable = AsyncSkippable(sel, indirect);
@@ -315,6 +334,14 @@ const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey&
         PipelineStore::SaveGraphics(key, std::hash<GraphicsPipelineKey>{}(key), job.sdata);
     }
     auto& slot = graphics_pipelines[key];
+    if (!job.pipeline && slot) {
+        // The job produced nothing: the pipeline the game made meanwhile stays.
+        return slot.get();
+    }
+    if (slot && slot.get() != job.pipeline.get()) {
+        // Replaced: remembered selections may name the old pipeline.
+        ForgetRemembered();
+    }
     slot = std::move(job.pipeline);
     return slot.get();
 }
@@ -391,6 +418,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
              perm_idx != 0 ? "(permutation)" : "");
     if (CompileTrace()) std::printf("Compile: shader %#llx stage %u permutation %zu%s\n", (unsigned long long)info.pgm_hash, u32(info.hw_stage), perm_idx, runtime_info.hw_stage == Shader::HwStage::Vertex && runtime_info.hw.vs.motion_vectors ? " (motion)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+    PrioritizeShaderImport(info.pgm_hash);
     CompileTimer timer{BbCompileLog::Kind::Shader, info.pgm_hash, u8(info.hw_stage), u16(perm_idx)};
 
     // BB_SHADER_CAPTURE: the inputs as they were, for the record.

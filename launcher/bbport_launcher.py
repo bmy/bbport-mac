@@ -16,6 +16,7 @@ from bbport_launcher_log import LogPage
 from bbport_launcher_online import OnlinePage
 from bbport_launcher_trophies import TrophiesPage
 from bbport_launcher_upscalers import UpscalerFiles
+import game_files
 
 
 # The window's pages and lists live in the bbport_launcher_*.py modules (mixins).
@@ -101,6 +102,7 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
         self.select_section(selected if selected in self.sidebar_rows else "game")
         self.update_launch_button()
         self.update_game_status()
+        self.update_update_status()
         self.update_user_status()
         self.update_upscaler_status()
 
@@ -153,6 +155,19 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
                                              tr("Открыть в файловом менеджере"),
                                              lambda _b: open_folder(self, self.game_dir())))
         game.add(self.game_row)
+        # The update folder: empty = <game>-UPDATE beside the game folder (scripts/game_files.py).
+        self.update_row = Adw.ActionRow(title=tr("Папка обновления (необязательно)"))
+        self.update_status = Gtk.Image()
+        self.update_row.add_suffix(self.update_status)
+        self.update_row.add_suffix(flat_button("folder-open-symbolic", tr("Выбрать папку обновления"),
+                                               self.on_choose_update))
+        self.update_row.add_suffix(flat_button("system-file-manager-symbolic",
+                                               tr("Открыть в файловом менеджере"),
+                                               lambda _b: open_folder(self, self.update_dir() or self.game_dir())))
+        self.update_reset = flat_button("edit-undo-symbolic", tr("Вернуть автопоиск"),
+                                        self.on_reset_update)
+        self.update_row.add_suffix(self.update_reset)
+        game.add(self.update_row)
         # Saves and the shader cache: user/ in the data directory unless chosen.
         self.user_row = Adw.ActionRow(title=tr("Папка сохранений"))
         self.user_status = Gtk.Image()
@@ -338,21 +353,21 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
         self.upscaler_row.connect("notify::selected", lambda *_: self.update_upscaler_status())
         upscaler.add(self.upscaler_row)
         # FSR 4.1.1 is built from the user's own AMD DLL (nothing of AMD's is shipped).
-        self.fsr411_row = Adw.ActionRow(title=tr("FSR 4.1.1 из своей DLL AMD"))
+        self.fsr411_row = Adw.ActionRow(title=tr("FSR 4.1.x из своей DLL AMD"))
         self.fsr411_button = Gtk.Button(valign=Gtk.Align.CENTER)
         self.fsr411_button.connect("clicked", self.on_fsr411_button)
         self.fsr411_row.add_suffix(self.fsr411_button)
         self.fsr411_row.set_visible((FSR4CAP_DIR / "build_assets.sh").is_file())
         libraries.add(self.fsr411_row)
         # FSR 4.1.2's models (INT8 RDNA2, INT8 Lite) from AMD's driver, also the user's own.
-        self.fsr412_row = Adw.ActionRow(title=tr("FSR 4.1.2 из драйвера AMD"))
+        self.fsr412_row = Adw.ActionRow(title=tr("Модели FSR 4.1.2 (INT8 RDNA2, INT8 Lite)"))
         self.fsr412_button = Gtk.Button(valign=Gtk.Align.CENTER, label=tr("Выбрать файл…"))
         self.fsr412_button.connect("clicked", self.on_fsr412_button)
         self.fsr412_row.add_suffix(self.fsr412_button)
         self.fsr412_row.set_subtitle(tr(
-            "Модели INT8 RDNA2 и INT8 Lite: установщик AMD Adrenalin 26.10.1+ (.exe) или "
-            "amdxcffx64.dll из него. Нужна и DLL FSR 4.1.x (как для FSR 4.1.1); ~4 минуты. "
-            "Модель выбирается в меню игры"))
+            "Одна amd_fidelityfx_upscaler_dx12.dll из AMD FSR SDK 2.4 или DLL 4.1.x вместе с драйверным "
+            "amdxcffx64.dll (Adrenalin 26.10.1+, или его установщик .exe); ~4 минуты. Модель выбирается "
+            "в меню игры"))
         self.fsr412_row.set_visible((FSR4CAP_DIR / "driver_model.py").is_file())
         libraries.add(self.fsr412_row)
         self.update_fsr411_row()
@@ -508,7 +523,8 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
     def describe_rows(self):
         """Each row's description (and its choices' notes) from launcher/settings_schema.json."""
         rows = {
-            "game_dir": self.game_row, "user_dir": self.user_row, "language": self.language_row,
+            "game_dir": self.game_row, "update_dir": self.update_row, "user_dir": self.user_row,
+            "language": self.language_row,
             "game_text_language": self.text_language_row, "game_voice_language": self.voice_language_row,
             "skip_network_choice": self.skip_network_row, "display": self.display_row,
             "fullscreen": self.fullscreen_row, "aspect_ratio": self.aspect_row,
@@ -528,7 +544,7 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
             "vk_validation": self.validation_row, **self.camera_speed_rows, **self.effect_rows,
         }
         # Rows whose subtitle shows a state (a path, a device): the description is a tooltip.
-        stateful = {"game_dir", "user_dir", "gpu", "gamepad", "display"}
+        stateful = {"game_dir", "update_dir", "user_dir", "gpu", "gamepad", "display"}
         for section in SETTINGS_SCHEMA["sections"]:
             for item in section["items"]:
                 row = rows.get(item["key"])
@@ -573,6 +589,28 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
         return Path(self.settings["user_dir"]).expanduser() if self.settings["user_dir"] \
             else DATA_DIR / "user"
 
+    def configured_update_dir(self):
+        value = self.settings.get("update_dir", "")
+        return Path(value).expanduser() if value else None
+
+    def update_dir(self):
+        """The update folder in use: the chosen one, else <game>-UPDATE beside the game folder."""
+        return self.configured_update_dir() or game_files.update_dir(self.game_dir(), env={})
+
+    def update_update_status(self):
+        chosen = self.configured_update_dir()
+        found = self.update_dir()
+        self.update_row.set_subtitle(
+            str(found) if chosen else (tr("Авто: {}").format(found) if found else tr("Авто: папка не найдена")))
+        ok = found is not None and (found / "eboot.bin").is_file()
+        self.update_status.set_from_icon_name(
+            "object-select-symbolic" if ok else ("dialog-warning-symbolic" if chosen else "document-new-symbolic"))
+        self.update_status.set_tooltip_text(
+            tr("eboot.bin найден в папке обновления") if ok else
+            (tr("В папке обновления нет eboot.bin") if found is not None
+             else tr("Папка обновления не найдена: берутся файлы игры")))
+        self.update_reset.set_sensitive(chosen is not None)
+
     def update_user_status(self):
         path = self.user_dir()
         custom = bool(self.settings["user_dir"])
@@ -597,6 +635,20 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
             if folder:
                 done(folder.get_path())
         dialog.select_folder(self, None, finish)
+
+    def on_choose_update(self, _button):
+        def chosen(path):
+            self.settings["update_dir"] = path
+            self.update_update_status()
+            self.update_game_status()
+            self.store()
+        self.choose_folder(tr("Папка обновления"), self.update_dir() or self.game_dir(), chosen)
+
+    def on_reset_update(self, _button):
+        self.settings["update_dir"] = ""
+        self.update_update_status()
+        self.update_game_status()
+        self.store()
 
     def on_choose_user(self, _button):
         def chosen(path):
@@ -641,19 +693,22 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
     def game_problem(self, path):
         """game_check.problem for the folder, kept until its eboot.bin or param.sfo changes (the
         image hash reads ~90 MB)."""
+        files = game_files.GameFiles(path, update=self.update_dir())
         try:
-            key = (str(path),) + tuple(
-                (f.stat().st_size, f.stat().st_mtime_ns) for f in (path / "eboot.bin", path / "sce_sys/param.sfo"))
+            key = (str(path), str(files.update),) + tuple(
+                (relative, f.stat().st_size, f.stat().st_mtime_ns)
+                for relative in ("eboot.bin", "sce_sys/param.sfo") for f in [files.path(relative)])
         except OSError:
-            key = (str(path),)
+            key = (str(path), str(files.update))
         if getattr(self, "_game_problem_key", None) != key:
             self._game_problem_key = key
-            self._game_problem = game_check.problem(path)
+            self._game_problem = game_check.problem(path, update=files.update)
         return self._game_problem
 
     def update_game_status(self):
         path = self.game_dir()
-        ok = bool(self.settings["game_dir"]) and (path / "eboot.bin").is_file()
+        files = game_files.GameFiles(path, update=self.update_dir())
+        ok = bool(self.settings["game_dir"]) and files.is_file("eboot.bin")
         self.game_row.set_subtitle(str(path) if self.settings["game_dir"] else tr("не выбрана"))
         # Other versions of the game start and then crash in its code (issues #7, #13, #14).
         problem = self.game_problem(path) if ok else None
@@ -662,9 +717,9 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
         elif problem:
             kind, title, version = problem
             tooltip = {
-                "missing_update": tr("Нужно обновление 1.09: скопируйте файлы дампа обновления 1.09 в папку игры с заменой (найдена версия {})").format(version),
-                "wrong_eboot": tr("eboot.bin не от версии 1.09: скопируйте eboot.bin из дампа обновления 1.09 в папку игры с заменой"),
-                "patched_eboot": tr("eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Скопируйте чистый eboot.bin из дампа обновления 1.09 в папку игры с заменой"),
+                "missing_update": tr("Нужно обновление 1.09: укажите папку обновления в лаунчере или положите дамп обновления рядом с папкой игры как CUSA03173-UPDATE (найдена версия {})").format(version),
+                "wrong_eboot": tr("eboot.bin не от версии 1.09: укажите папку обновления с eboot.bin 1.09 или замените eboot.bin в папке игры"),
+                "patched_eboot": tr("eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Укажите папку обновления с чистым eboot.bin 1.09 или замените этот eboot.bin"),
                 "other_title": tr("Это не магазинное издание Bloodborne (найдено {}): нужен Bloodborne любого региона с обновлением 1.09").format(title),
                 "unreadable": tr("eboot.bin не читается как расшифрованный исполняемый файл PS4: сделайте дамп заново"),
                 "damaged_files": tr("Файлы игры повреждены при распаковке: шейдеры не распаковываются, игра зависнет на загрузке. Распакуйте игру и обновление 1.09 заново исправленным инструментом (issue #81)"),
@@ -679,6 +734,7 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
     def on_choose_game(self, _button):
         def chosen(path):
             self.settings["game_dir"] = path
+            self.update_update_status()
             self.update_game_status()
             self.store()
         self.choose_folder(tr("Папка игры (с eboot.bin)"), self.game_dir(), chosen)
@@ -999,6 +1055,10 @@ class LauncherWindow(ContentPages, OnlinePage, TrophiesPage, LogPage, UpscalerFi
         self.update_game_status()
         self.refresh_trophies()  # what this session unlocked, and the names once decrypted
         self.append_log(tr("\n— игра завершилась (код {}) —\n").format(status))
+        if status == 0:
+            # Exit to desktop and the game's own quit both end it with code 0: the launcher has
+            # nothing left to show. A crash or a signal keeps the window and the log (#399).
+            self.close()
 
     def on_close(self, _window):
         self.store()
@@ -1028,7 +1088,10 @@ def play():
     # The launcher window does this in its constructor; without it the in-game menu's language
     # was the module default (Russian) whatever was chosen (#134).
     set_language(settings.get("ui_language", ""))
-    if not (Path(settings["game_dir"]).expanduser() / "eboot.bin").is_file():
+    game = Path(settings["game_dir"]).expanduser()
+    update = Path(settings["update_dir"]).expanduser() if settings.get("update_dir") \
+        else game_files.update_dir(game, env={})
+    if not game_files.GameFiles(game, update=update).is_file("eboot.bin"):
         print("bbport: choose the game folder in the launcher first", file=sys.stderr)
         return 1
     os.chdir(PORT_DIR)
@@ -1045,6 +1108,17 @@ def build_fsr411(arguments):
 
 
 if __name__ == "__main__":
+    if "--print-env" in sys.argv[1:]:
+        # The game environment the launcher would use now (its bbport.ini settings), as KEY=VALUE
+        # lines — only the keys the launcher sets or changes, not the inherited environment. The
+        # playtest recorder sources this so a recording matches what the launcher shows.
+        _settings = load_settings()
+        set_language(_settings.get("ui_language", ""))   # as --play: BB_MENU_LANGUAGE follows it
+        _env = game_environment(_settings)
+        for _k, _v in _env.items():
+            if os.environ.get(_k) != _v:
+                print(f"{_k}={_v}")
+        sys.exit(0)
     if "--play" in sys.argv[1:]:
         sys.exit(play())
     if "--build-fsr411" in sys.argv[1:]:

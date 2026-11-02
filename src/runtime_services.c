@@ -302,9 +302,14 @@ static ABI int32_t trophy_context(int32_t *ctx,int32_t user,uint32_t label,uint6
 static ABI int32_t trophy_handle(int32_t *handle) { if (!handle) return TROPHY_INVALID; *handle=new_id(); return 0; }
 static ABI int32_t trophy_register(int32_t ctx,int32_t handle,uint64_t options) {
     (void)ctx; (void)handle; (void)options;
-    char sce_sys[1024];
-    if (runtime_file_host_path("/app0/sce_sys",sce_sys,sizeof(sce_sys))) sce_sys[0]=0;
-    bbgpu_trophy_setup(sce_sys[0] ? sce_sys : NULL,runtime_file_user_dir());
+    /* The update's sce_sys may hold only param.sfo: npbind.dat and the trophy package stay in the
+     * game's folder, so trophy setup looks in both (issue #397). */
+    char sce_sys[1024], sce_sys_game[1024];
+    if (runtime_file_host_dirs("/app0/sce_sys",sce_sys,sizeof(sce_sys),sce_sys_game,sizeof(sce_sys_game))) {
+        if (runtime_file_host_path("/app0/sce_sys",sce_sys,sizeof(sce_sys))) sce_sys[0]=0;
+        sce_sys_game[0]=0;
+    }
+    bbgpu_trophy_setup(sce_sys[0] ? sce_sys : NULL,sce_sys_game[0] ? sce_sys_game : NULL,runtime_file_user_dir());
     return 0;
 }
 static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *platinum) {

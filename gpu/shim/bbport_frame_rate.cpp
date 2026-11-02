@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
 
 namespace BbFrameRate {
@@ -68,11 +69,58 @@ struct alignas(64) Live {
 };
 Live* live = nullptr;
 float model_turn_base = 0.0f;         ///< the game's own model_turn (its constant, read at start)
-int base_rate = 0;               /// the launched mode's rate (with BB_FPS_LIMIT)
+int mode_rate = 0;               ///< the launched mode's rate (BB_FPS), 30..MaxRate
+int launch_limit = 0;            ///< BB_FPS_LIMIT at launch (0: none)
 std::atomic<int> live_limit{0};
+/// Frames generated between the game's frames (frame generation off: 0). The pacer's rate is the
+/// output limit over this + 1, so the limit counts the frames shown, generated ones included.
+std::atomic<int> generation_frames{0};
+/// A pacer rate for the game thread to take (FrameStep writes live->shortest itself: the guest and
+/// the presenter must not race on it).
+std::atomic<int> requested_rate{0};
+int applied_rate = 0;            ///< the pacer rate last requested
+std::mutex rate_mutex;           ///< ApplyRate (the presenter and the menu) and its state
+
+/// The game thread takes a rate the presenter or the menu asked for.
+void ApplyPendingRate() {
+    if (const int rate = requested_rate.exchange(0, std::memory_order_acquire); rate > 0) {
+        live->shortest = 1.0f / float(rate);
+    }
+}
+
+/// Requests the game's pacer rate for the limit and the generated frames (once the hooks run).
+void ApplyRate() {
+    if (!unlocked.load(std::memory_order_acquire) || !live) {
+        return;
+    }
+    std::scoped_lock lock{rate_mutex};
+    const int chosen = live_limit.load(std::memory_order_relaxed);
+    const int generated = generation_frames.load(std::memory_order_relaxed);
+    int rate;
+    if (chosen > 0) {
+        // A live limit raises a lower launched mode, as before; with frame generation it counts
+        // the frames shown: the game's frames are the limit over the generated ones plus one.
+        rate = generated > 0 ? std::max(30, chosen / (generated + 1)) : chosen;
+    } else if (launch_limit > 0) {
+        rate = generated > 0 ? std::min(mode_rate, std::max(30, launch_limit / (generated + 1)))
+                             : std::min(mode_rate, launch_limit);
+    } else {
+        // No limit: the mode is the game's own rate; frame generation multiplies it (as before).
+        rate = mode_rate;
+    }
+    rate = std::clamp(rate, 30, MaxRate);
+    // Store even when unchanged: a pending older request must not win (60 -> 120 -> 60).
+    requested_rate.store(rate, std::memory_order_release);
+    if (rate != applied_rate) {
+        applied_rate = rate;
+        std::printf("Frame rate: %d FPS game rate for %d FPS output (%d generated per frame)\n", rate,
+                    rate * (generated + 1), generated);
+    }
+}
 
 /// The pacer at the main loop's step (rdi: it): this frame's values.
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
+    ApplyPendingRate(); // a limit or frame generation change from the presenter or the menu
     // Low latency (NVIDIA Reflex, AMD Anti-Lag 2): the driver's sleep before the frame's
     // simulation.
     Vulkan::LowLatency::Get().GameFrameStart();
@@ -408,20 +456,22 @@ void PatchImage(unsigned char* image, std::uint64_t) {
     live->model_turn = model_turn_base;
     // The mode's rate and BB_FPS_LIMIT (the launcher's frame rate limit): the game's pacer waits for
     // it itself, before the frame's simulation (lower latency than holding finished frames back at
-    // the present).
-    int rate = std::clamp(mode, 30, MaxRate);
+    // the present). ApplyRate divides it by the generated frames once frame generation is on.
+    mode_rate = std::clamp(mode, 30, MaxRate);
     if (const char* limit = bb_env("BB_FPS_LIMIT"); limit && std::atoi(limit) > 0) {
-        rate = std::min(rate, std::clamp(std::atoi(limit), 30, MaxRate));
+        launch_limit = std::clamp(std::atoi(limit), 30, MaxRate);
     }
-    live->shortest = 1.0f / float(rate);
-    base_rate = rate;
+    live->shortest = 1.0f / float(mode_rate);
+    applied_rate = mode_rate;
     // The core first: without all three the game keeps its own frame rate.
     if (!(HookPacerMode() && HookPacerLate() && HookStep())) {
         std::printf("Frame rate: the game's frame pacer is not the expected code: 30 FPS\n");
         mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
         return;
     }
-    unlocked = true;
+    unlocked.store(true, std::memory_order_release);
+    ApplyRate(); // the launched limit, and generated frames if frame generation is already on
+    ApplyPendingRate();
     int steps = HookFixedStep(0x17f9b71, -0x48) + HookFixedStep(0x1572a7d, -0x30);
     const int run = HookRunSpeed();
     const bool cloth = HookClothStiffness();
@@ -450,12 +500,22 @@ bool Unlocked() {
 }
 void SetLimit(int fps) {
     live_limit.store(fps, std::memory_order_relaxed);
-    if (!unlocked.load(std::memory_order_relaxed) || !live) {
+    if (!unlocked.load(std::memory_order_acquire) || !live) {
+        return; // the hooks do not run (30 FPS or BB_FRAME_HOOKS=0): nothing to apply
+    }
+    ApplyRate();
+    if (fps > 0) {
+        std::printf("Frame rate: limit %d FPS (live)\n", fps);
+    } else {
+        std::printf("Frame rate: limit as launched (live)\n");
+    }
+}
+void SetGenerationFrames(int frames) {
+    frames = std::clamp(frames, 0, 3);
+    if (generation_frames.exchange(frames, std::memory_order_relaxed) == frames) {
         return;
     }
-    const int rate = fps > 0 ? std::clamp(fps, 30, MaxRate) : base_rate;
-    live->shortest = 1.0f / float(rate);
-    std::printf("Frame rate: limit %d FPS (live)\n", rate);
+    ApplyRate();
 }
 int Limit() {
     return live_limit.load(std::memory_order_relaxed);

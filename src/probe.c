@@ -25,6 +25,9 @@
 #include <pthread.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#ifndef _WIN32
+#include <sys/prctl.h>
+#endif
 #ifdef _WIN32
 #include <process.h>
 #include <windows.h>
@@ -96,10 +99,12 @@ static void print_environment(void) {
 /* The game's code was compiled for the PS4's CPU (AMD Jaguar) and runs as it is: AVX, BMI1
  * (andn/bextr/blsr/tzcnt), MOVBE, LZCNT and POPCNT, thousands of each in eboot.bin. A CPU without
  * them stops at the first one with SIGILL (exit code 132, issue #26), and lzcnt/tzcnt even run as
- * bsr/bsf there, with other results. Said before the game starts; BB_SKIP_CPU_CHECK=1 skips it. */
+ * bsr/bsf there, with other results. Said before the game starts; BB_SKIP_CPU_CHECK=1 only skips
+ * the exit, so the SIGILL handler can name the missing instructions (#393). */
+static char cpu_missing[64];
 static void check_cpu(void) {
     const char *skip = bb_env("BB_SKIP_CPU_CHECK");
-    if (skip && !strcmp(skip, "1")) return;
+    const int skipped = skip && !strcmp(skip, "1");
     unsigned a, b, c, d, leaf1_c = 0, leaf7_b = 0, ext1_c = 0;
     if (__get_cpuid(1, &a, &b, &c, &d)) leaf1_c = c;
     if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) leaf7_b = b;
@@ -115,17 +120,23 @@ static void check_cpu(void) {
         {(ext1_c & bit_LZCNT) != 0, "LZCNT"}, {(leaf1_c & bit_POPCNT) != 0, "POPCNT"},
         {(leaf1_c & bit_SSE4_2) != 0, "SSE4.2"},
     };
-    char missing[64] = "";
     for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
         if (features[i].present) continue;
-        if (missing[0]) strcat(missing, ", ");
-        strcat(missing, features[i].name);
+        if (cpu_missing[0]) strcat(cpu_missing, ", ");
+        strcat(cpu_missing, features[i].name);
     }
-    if (!missing[0]) return;
+    if (!cpu_missing[0]) return;
+    if (skipped) {
+        fprintf(stderr,
+                "WARNING: this CPU lacks %s. The game's code needs Haswell/Ryzen and will stop "
+                "with SIGILL (signal 4) at the first such instruction; BB_SKIP_CPU_CHECK=1 only "
+                "skips this check.\n", cpu_missing);
+        return;
+    }
     fprintf(stderr,
             "ERROR: this CPU lacks %s. Bloodborne's code was compiled for the PS4's CPU and uses "
             "these instructions directly: it needs an Intel Haswell (4th generation Core, 2013) or "
-            "newer, or an AMD Ryzen. BB_SKIP_CPU_CHECK=1 starts anyway.\n", missing);
+            "newer, or an AMD Ryzen. BB_SKIP_CPU_CHECK=1 starts anyway.\n", cpu_missing);
     exit(1);
 }
 static uint64_t read64(FILE *f) {
@@ -217,6 +228,29 @@ static void patch_guest_tls(const Segment *segments, uint64_t ns) {
     printf("Runtime: %" PRIu64 " guest thread pointer loads read TEB TLS slot %d\n",patched,bb_guest_tls_slot());
 }
 #endif
+/* BB_FAULT_WAIT=1 (PR #165 by AndiMajore): a fatal fault or a GPU-library assertion leaves the
+ * process alive, stopped in its handler, so a debugger can attach to the faulting thread with its
+ * registers and stack still there: bash tools/debug_attach.sh <pid>. Any process of this user may
+ * attach (PR_SET_PTRACER_ANY, set at startup). Exported (-rdynamic): libbbgpu.so calls it too.
+ * Linux only (gdb); on Windows it returns. */
+void bb_fault_wait(const char *what) {
+#ifndef _WIN32
+    const char *wait = getenv("BB_FAULT_WAIT");
+    if (!wait || strcmp(wait, "1")) return;
+    char line[256];
+    snprintf(line, sizeof(line), "bbport: %s; BB_FAULT_WAIT=1: the process stays alive for a debugger:"
+             " bash tools/debug_attach.sh %d\n", what, (int)getpid());
+    { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    if (fork() == 0) {
+        snprintf(line, sizeof(line), "%s. Waiting for a debugger: bash tools/debug_attach.sh %d", what, (int)getppid());
+        execlp("notify-send", "notify-send", "-u", "critical", "bbport stopped", line, (char *)NULL);
+        _exit(0);
+    }
+    for (;;) pause();
+#else
+    (void)what;
+#endif
+}
 static void fault(int sig, siginfo_t *info, void *context) {
     /* GPU page tracking (write-protected guest pages) is resolved first. */
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
@@ -244,6 +278,13 @@ static void fault(int sig, siginfo_t *info, void *context) {
     else
         snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    if (sig == SIGILL && cpu_missing[0]) {
+        /* #393: BB_SKIP_CPU_CHECK=1 let the game reach the first instruction this CPU lacks. */
+        snprintf(line, sizeof(line),
+                 "  this CPU lacks %s; the game's code needs Haswell/Ryzen (BB_SKIP_CPU_CHECK=1 "
+                 "skips only the startup check)\n", cpu_missing);
+        ssize_t written_=write(2, line, strlen(line)); (void)written_;
+    }
 #ifdef _WIN32
     {
         char mem[256];
@@ -311,6 +352,8 @@ static void fault(int sig, siginfo_t *info, void *context) {
             snprintf(line, sizeof(line), "  #%d %p\n", i, frames[i]);
         ssize_t written_=write(2, line, strlen(line)); (void)written_;
     }
+    snprintf(line, sizeof(line), "fault (signal %d)", sig);
+    bb_fault_wait(line);
     _exit(128 + sig);
 }
 static uintptr_t exe_base;
@@ -427,6 +470,12 @@ static int sfo_value(const char *path, const char *key, char *text, size_t text_
     }
     return 0;
 }
+/* The game's param.sfo: the update folder's copy when there is one (its version is the installed
+ * one), else the game folder's (issue #397). */
+static void game_sfo_path(const char *app0, char *out, size_t size) {
+    if (app0 && !runtime_file_host_path("/app0/sce_sys/param.sfo", out, size)) return;
+    snprintf(out, size, "%s/sce_sys/param.sfo", app0 ? app0 : ".");
+}
 static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t bytes) {
     for (uint64_t i = 0; i < count; ++i)
         if (address >= segments[i].address && bytes <= segments[i].size &&
@@ -519,6 +568,19 @@ int main(int argc, char **argv) {
     if (argc == 7 && !strcmp(argv[1], "--import-shaders"))
         return bbgpu_import_shader_recipes(argv[2], argv[3], argv[4], strtoull(argv[5], NULL, 16),
                                            strtoull(argv[6], NULL, 16));
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--precompile")) {
+        char cache[4096], serial[16] = "UNKNOWN", sfo[4096];
+        const char *user = getenv("BB_GPU_USER_DIR");
+        if (argc == 4) {
+            snprintf(cache, sizeof(cache), "%s", argv[3]);
+        } else {
+            snprintf(sfo, sizeof(sfo), "%s/sce_sys/param.sfo", argv[2]);
+            sfo_value(sfo, "TITLE_ID", serial, sizeof(serial), NULL);
+            snprintf(cache, sizeof(cache), "%s/cache/%s", user && *user ? user : "user", serial);
+        }
+        const char *pack = getenv("BB_SHADER_RECIPES");
+        return bbgpu_precompile(cache, pack && *pack ? pack : NULL, argv[2]);
+    }
     if (argc == 3 && !strcmp(argv[1], "--rebuild-shader-cache"))
         return bbgpu_rebuild_shader_cache(argv[2]);
     if (argc == 9 && !strcmp(argv[1], "--merge-shader-metas"))
@@ -570,7 +632,7 @@ int main(int argc, char **argv) {
     if (app0) {
         runtime_file_configure(app0, user_dir ? user_dir : "user");
         char sfo[4096], id[16]="";
-        snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
+        game_sfo_path(app0,sfo,sizeof(sfo));
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
             runtime_savedata_configure(id);
         char serial[16]="", title[128]="", version[16]="";
@@ -585,6 +647,9 @@ int main(int argc, char **argv) {
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+#ifndef _WIN32
+    { const char *w = getenv("BB_FAULT_WAIT"); if (w && !strcmp(w, "1")) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0); }
+#endif
     Dl_info self_info;
     if (dladdr((void *)main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
 #ifndef _WIN32
@@ -698,7 +763,7 @@ int main(int argc, char **argv) {
     if (!cpu_only) {
         char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
-        snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
+        game_sfo_path(app0,sfo,sizeof(sfo));
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);

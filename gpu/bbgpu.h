@@ -20,6 +20,8 @@ typedef struct {
 void bbgpu_register_kernel(void);
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int bbgpu_init(const BbGpuConfig *config);
+/* Saves the driver's pipeline cache now: for exits that run no destructors (_exit, _Exit). */
+void bbgpu_save_pipeline_caches(void);
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */
 uintptr_t bbgpu_resolve(const char *scoped_nid);
 /* Called first by the loader's SIGSEGV handler: 1 when a GPU page-tracking fault was handled. */
@@ -55,6 +57,9 @@ int bbgpu_video_active(void);
 int bbgpu_world_active(void);
 /* Microseconds the world has been shown (the pad recording clock). */
 unsigned long long bbgpu_world_us(void);
+/* Cumulative counters for a scene-loaded check (runtime_pad/sample.c): frames presented and total
+ * draws. Both are monotonic; the caller takes per-second deltas to get draws/frame. */
+void bbgpu_frame_counters(uint64_t *frames, uint64_t *draws);
 int bbgpu_video_skip(void);
 typedef int (*BbGpuPointerQuery)(void);
 void bbgpu_add_pointer_query(BbGpuPointerQuery query);
@@ -68,10 +73,11 @@ void bbgpu_filter_pad(uint32_t *buttons, const uint8_t *sticks);
 float bbgpu_frame_aspect(void);
 /* A line of text over the game, near the bottom, until called with NULL (any thread). */
 void bbgpu_overlay_banner(const char *utf8);
-/* Trophies (gpu/shim/bbport_trophies.cpp): setup takes the game's sce_sys folder and the user
- * folder (once); unlock keeps the trophy and announces it over the frame the first time, and
- * returns the platinum unlocked along with it, else -1. */
-void bbgpu_trophy_setup(const char *sce_sys_host_dir, const char *user_dir);
+/* Trophies (gpu/shim/bbport_trophies.cpp): setup takes the update's sce_sys folder, the game's
+ * (files the update does not have: issue #397) and the user folder (once); unlock keeps the trophy
+ * and announces it over the frame the first time, and returns the platinum unlocked along with it,
+ * else -1. Either sce_sys folder may be NULL. */
+void bbgpu_trophy_setup(const char *sce_sys_host_dir, const char *sce_sys_game_host_dir, const char *user_dir);
 int bbgpu_trophy_unlock(int id);
 /* Native mouse look: turns the game's camera (radians, applied at its next update); 0 when the
  * camera hook is not in (another game version, BB_NATIVE_MOUSE=0) or the camera does not take the
@@ -95,6 +101,9 @@ int bbgpu_merge_shader_packs(const char *cache_dir, const char *pack_a, const ch
 int bbgpu_export_shader_recipes(const char *cache_dir, const char *game_dir, const char *out_path);
 int bbgpu_import_shader_recipes(const char *cache_dir, const char *pack, const char *game_dir,
                                 unsigned long long motion_params, unsigned long long motion_positions);
+/* bb-probe --precompile GAME_DIR [CACHE_DIR]: translate the shader recipes and every cache
+ * input without SPIR-V (no game running; the cache profile.bin selects the GPU). */
+int bbgpu_precompile(const char *cache_dir, const char *pack, const char *game_dir);
 /* 1 while the free camera (the community patch) is on: the mouse drives it through the right stick. */
 int bbgpu_free_camera(void);
 /* The game's current camera state (its projection parameters at +0x50), 0 until known. */

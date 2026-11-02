@@ -18,6 +18,7 @@
 #include <vk_mem_alloc.h>
 
 #include "bbport_toggles.h"
+#include "buffers/vram_pressure.h"
 #include "common/assert.h"
 #include "render/gcn_to_vk.h"
 #include "vulkan/instance.h"
@@ -238,8 +239,36 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
     // vmaCreateImage in its three steps, each timed (the frame stats' stall lines).
     const auto t0 = split_now();
     VkResult result = VK_SUCCESS;
+    const bool force_full = VramPressure::TestFull(0);
     if (!device) {
-        result = vmaCreateImage(allocator, &vk_create_info, &alloc_ci, &handle, &allocation, &alloc_info);
+        result = force_full ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                            : vmaCreateImage(allocator, &vk_create_info, &alloc_ci, &handle,
+                                             &allocation, &alloc_info);
+        if ((result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
+            VramPressure::FallbackEnabled()) {
+            // The texture cache's own lock may be held here: no collector call (it locks the
+            // cache again). NoteVramShort makes the next one evict by submissions; the image
+            // itself goes to system memory rather than stopping the game.
+            VramPressure::NoteOutOfMemory();
+            VmaAllocationCreateInfo fallback = alloc_ci;
+            fallback.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            fallback.preferredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            const VkResult again =
+                vmaCreateImage(allocator, &vk_create_info, &fallback, &handle, &allocation, &alloc_info);
+            if (again == VK_SUCCESS) {
+                VramPressure::NoteFallback(alloc_info.size);
+                static std::atomic<std::uint32_t> printed{0};
+                const std::uint32_t now = BbStats::coarse_second.load(std::memory_order_relaxed);
+                if (now != printed.load(std::memory_order_relaxed)) {
+                    printed.store(now, std::memory_order_relaxed);
+                    std::printf("Image: VRAM full: %ux%u in system memory (slower), %llu MiB so far\n",
+                                image_ci.extent.width, image_ci.extent.height,
+                                (unsigned long long)(VramPressure::FallbackBytes() >> 20));
+                }
+                result = VK_SUCCESS;
+            }
+        }
     } else {
         result = VkResult(device.createImage(&image_ci, nullptr, reinterpret_cast<vk::Image*>(&handle)));
     }
@@ -248,7 +277,34 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
     if (split && result == VK_SUCCESS) {
         VmaAllocationCreateInfo split_ci = alloc_ci;
         split_ci.usage = VMA_MEMORY_USAGE_GPU_ONLY; // AUTO needs the create info
-        result = vmaAllocateMemoryForImage(allocator, handle, &split_ci, &allocation, &alloc_info);
+        result = force_full ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                            : vmaAllocateMemoryForImage(allocator, handle, &split_ci, &allocation,
+                                                        &alloc_info);
+        if ((result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
+            VramPressure::FallbackEnabled()) {
+            VramPressure::NoteOutOfMemory();
+            // Not VMA_MEMORY_USAGE_AUTO*: vmaAllocateMemoryForImage has no buffer/image usage to
+            // infer from and refuses AUTO (an assert in debug). Host-visible memory if the image's
+            // memory type bits allow it; otherwise this fails and the assert below reports it.
+            VmaAllocationCreateInfo fallback = alloc_ci;
+            fallback.usage = VMA_MEMORY_USAGE_UNKNOWN;
+            fallback.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+            fallback.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            const VkResult again = vmaAllocateMemoryForImage(allocator, handle, &fallback,
+                                                             &allocation, &alloc_info);
+            if (again == VK_SUCCESS) {
+                VramPressure::NoteFallback(alloc_info.size);
+                static std::atomic<std::uint32_t> printed{0};
+                const std::uint32_t now = BbStats::coarse_second.load(std::memory_order_relaxed);
+                if (now != printed.load(std::memory_order_relaxed)) {
+                    printed.store(now, std::memory_order_relaxed);
+                    std::printf("Image: VRAM full: %ux%u in system memory (slower), %llu MiB so far\n",
+                                image_ci.extent.width, image_ci.extent.height,
+                                (unsigned long long)(VramPressure::FallbackBytes() >> 20));
+                }
+                result = VK_SUCCESS;
+            }
+        }
         if (result != VK_SUCCESS) {
             device.destroyImage(vk::Image{handle});
         }
@@ -348,13 +404,8 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     const vk::Format format = instance.GetSupportedFormat(info.pixel_format, format_features);
     const vk::ImageType vk_type = VulkanType(info.type);
     const auto query = [&] {
-        return instance.GetPhysicalDevice().getImageFormatProperties2(vk::PhysicalDeviceImageFormatInfo2{
-            .format = format,
-            .type = vk_type,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = usage_flags,
-            .flags = create_flags,
-        });
+        return instance.GetImageFormatProperties(format, vk_type, vk::ImageTiling::eOptimal,
+                                                 usage_flags, create_flags);
     };
     auto properties = query();
     // Storage is asked for every color and compressed image; a driver may refuse it for a format

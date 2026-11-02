@@ -16,6 +16,7 @@ import struct
 import sys
 
 import game_check
+import game_files
 
 
 def span(data, offset, size):
@@ -148,7 +149,8 @@ class GameCheckError(Exception):
 
 
 def prepare(game, out):
-    source = (game / 'eboot.bin').read_bytes()
+    files = game_files.GameFiles(game)
+    source = files.read_bytes('eboot.bin')
     elf, header, ph, segments, missing = parse_self(source)
     loads = [p for p in ph if p['type'] in (1, 0x61000010)]
     def mapped(addr, size=8):
@@ -233,7 +235,7 @@ def prepare(game, out):
                   'sceKernelGetDirectMemorySize', 'sceKernelAllocateDirectMemory',
                   'sceKernelMapDirectMemory', 'sceKernelReleaseDirectMemory', 'sceKernelMunmap')
     known = {nid(name): name for name in candidates}
-    libc_evidence = inspect_libc(game / 'sce_module/libc.prx')
+    libc_evidence = inspect_libc(files.path('sce_module/libc.prx'))
     out.mkdir(parents=True, exist_ok=True)
     # A deliberately small format, consumed by probe.c; no host struct packing.
     with (out / 'boot.bin').open('wb') as f:
@@ -253,18 +255,21 @@ def prepare(game, out):
     (out / 'entry.bin').write_bytes(image[:1024])
     resources = collections.Counter()
     total_bytes = 0
-    for path in (game / 'dvdroot_ps4').rglob('*'):
-        if path.is_file():
-            resources[path.relative_to(game / 'dvdroot_ps4').parts[0]] += 1
+    for relative, path in files.walk('dvdroot_ps4'):
+        if len(relative.parts) > 1:
+            resources[relative.parts[1]] += 1
             total_bytes += path.stat().st_size
+    source_path = files.path('eboot.bin')
     report = dict(source_sha256=hashlib.sha256(source).hexdigest(), source_bytes=len(source),
-                  sfo=sfo((game / 'sce_sys/param.sfo').read_bytes()), entry=hex(header[4]),
+                  source_path=str(source_path), source_mtime_ns=source_path.stat().st_mtime_ns,
+                  update=str(files.update) if files.update is not None else None,
+                  sfo=sfo(files.read_bytes('sce_sys/param.sfo')), entry=hex(header[4]),
                   image_bytes=size, program_headers=ph, self_segments=segments,
                   unavailable_metadata_headers=missing, needed=[string(v) for t, v in dyn if t == 1],
                   relocation_counts=dict(counts), import_count=len(names), imports=names,
                   import_name_hints={name: known[name.split('#')[0]] for name in names if name.split('#')[0] in known},
                   libc_evidence=libc_evidence,
-                  bundled_modules=sorted(p.name for p in (game / 'sce_module').iterdir()),
+                  bundled_modules=files.list_dir('sce_module'),
                   resources=dict(resources), resource_bytes=total_bytes,
                   status='Prepared only; execution and Vulkan are tested separately.')
     (out / 'analysis.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

@@ -16,6 +16,7 @@ addresses, from the PRs' authors).
 | PR #339 | maiconjsv | test_online takes the module path |
 | PR #342 | whp199 | BBSC: hunter's kit, Kin Bell signs and summons in every area (merged without its memory.h part) |
 | PR #343 | whp199 | guard GX occlusion queries without a handle (crash 0x2169edc, #336) |
+| PR #296 | whp199 | online module: plain-words login notices, whole log lines, no secrets in logs, UPnP lease |
 | PR #346 | DominickCobb-rs | BBSC off: vanilla bells back |
 | PR #347 | Sarxzer | French launcher translation |
 | PR #360 | wheat32 | larger graphics heaps for texture packs (#240) |
@@ -59,9 +60,9 @@ The same fixes as ours were also proposed in PR #137 (Aryxa, libcuda for DLSS in
 PR #140 (Obrikash, device without the optional DLSS extensions) and PR #235 (noelmiller, the
 client version for shadNet); they are credited too.
 
-Not merged (open on GitHub, to decide): #364 AndiMajore (trophies per user and in-game toasts;
-overlaps guutol's port), #296 whp199 (bbnet20 login notices, no secrets in logs), #165 / #167 /
-#223 / #226 AndiMajore, #156 AyrtonSanabio, #138 Ifjy, #127 GerasimosKan.
+Not merged (open on GitHub, to decide): #167 / #223 AndiMajore (old renderer), #79 Convez (Nix flake).
+Closed after 0.7: #364, #127, #138, #6, #8, #24 (done otherwise), #226 (0.51 only), #50.
+Taken after 0.7 for the next release: #156 AyrtonSanabio, #165 AndiMajore (docs/CHANGES_after_0.7.md).
 
 ```
 Co-authored-by: Qiming-Liu <68600416+Qiming-Liu@users.noreply.github.com>

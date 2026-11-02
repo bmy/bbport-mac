@@ -155,6 +155,13 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
         image.hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
                                  image.info.guest_size);
     }
+    // GPU-written: its bytes as they are now, before writes into them go unseen. The collector
+    // writes the GPU's data back only if they stayed so.
+    if (True(image.flags & ImageFlagBits::GpuModified) &&
+        False(image.flags & ImageFlagBits::MaybeCpuDirty)) {
+        image.maybe_dirty_hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
+                                             image.info.guest_size);
+    }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
     UntrackImage(image_id);
 }

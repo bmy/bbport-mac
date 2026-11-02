@@ -67,8 +67,17 @@ if [[ -z ${PYTHON:-} ]]; then
 fi
 if [[ -z ${PYTHON:-} ]]; then echo 'Install Python 3 or set PYTHON.' >&2; exit 1; fi
 # BB_GAME_DIR: the game's folder (eboot.bin, sce_module, ...); default next to this directory.
+# BB_UPDATE_DIR: its update folder; empty: <game>-UPDATE beside it (scripts/game_files.py). The
+# update may hold eboot.bin, sce_module and sce_sys/param.sfo, so the game folder need not.
 game=${BB_GAME_DIR:-../CUSA03173}
-if [[ ! -f $game/eboot.bin ]]; then echo "No eboot.bin in $game (set BB_GAME_DIR)." >&2; exit 1; fi
+if [[ ! -f $game/eboot.bin ]] &&
+   ! "$PYTHON" scripts/game_files.py --find "$game" eboot.bin >/dev/null 2>&1; then
+    echo "No eboot.bin in $game or its update folder (set BB_GAME_DIR / BB_UPDATE_DIR)." >&2
+    exit 1
+fi
+# The runtime and the preparation scripts look for the update beside the game the user chose,
+# not beside run.py's merged mod view (--app0).
+export BB_GAME_DIR=$(realpath -sm -- "$game")
 original_game=$game
 game=$("$PYTHON" scripts/mods.py "$game" --out "$out" \
     --mods-dir "${BB_MODS_DIR:-$data/mods}" --config "${BB_MODS_CONFIG:-$data/mods.json}" \

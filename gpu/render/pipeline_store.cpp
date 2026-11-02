@@ -16,8 +16,10 @@
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "render/blob_store.h"
+#include "render/driver_pcache.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_store.h"
+#include "render/shader_capture.h"
 #include "shader/info.h"
 #include "shader/specialization.h"
 #include "vulkan/instance.h"
@@ -283,6 +285,12 @@ std::optional<size_t> PipelineCache::AdoptImportedPermutation(std::vector<u8>&& 
     PipelineStore::SaveShaderMeta(info, spec, HashCombine(info.pgm_hash, idx), idx);
     PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, idx);
     if (!input.empty()) {
+        // The record names the permutation it was made for; the adopted one has another index.
+        BbShaderCapture::Input record;
+        if (BbShaderCapture::ReadInput(input, record)) {
+            record.perm_idx = idx;
+            input = BbShaderCapture::WriteInput(record);
+        }
         PipelineStore::SaveShaderInput(std::move(input), info.pgm_hash, idx);
     }
     spec.info = &program.info;
@@ -379,6 +387,7 @@ void PipelineCache::DropPreloaded() {
     // preloaded is kept.
     graphics_pipelines.clear();
     compute_pipelines.clear();
+    ForgetRemembered();
     std::unordered_set<VkShaderModule> modules;
     for (const auto& [_, program] : program_cache) {
         if (!program) {
@@ -534,6 +543,9 @@ void PipelineCache::WarmUp() {
 }
 
 void PipelineCache::Sync() {
+    if (driver_pcache) {
+        driver_pcache->SaveNow();
+    }
     Store().Close();
 }
 

@@ -35,6 +35,7 @@ class DirtyTracker;
 #include "buffers/buffer.h"
 #include "buffers/fault_buffer.h"
 #include "buffers/range_set.h"
+#include "buffers/vram_budget.h"
 #include "vulkan/timeline.h"
 
 
@@ -638,6 +639,15 @@ private:
     /// Whether a new mirror of `bytes` fits in what the GPU has left (our device memory live now,
     /// not the driver's once-a-second reading): else the run waits, read in place meanwhile.
     bool LayerRoomFor(u64 bytes);
+    /// No mirror allocations until this frame after one found no room (all promotion paths).
+    VramBudget::MirrorRetry layer_mirror_retry;
+    /// Largest a mirror may grow to: BB_MIRROR_MAX_MB or VramBudget::MirrorMaxBytes (0: no cap).
+    u64 LayerMaxMirrorBytes();
+    /// A pooled mirror of `bytes`' size class is available, so no driver allocation is needed.
+    bool LayerPooledFor(u64 bytes) const;
+    /// Mirrors that somehow were made outside DEVICE_LOCAL: moved back in place and retired
+    /// (LayerMaintain; mirrors are VRAM-only by construction, this catches old/other paths).
+    void LayerRetireSystemMirrors();
     /// A retired mirror the GPU is done with: kept for LayerNewMirror (BB_MIRROR_POOL_MB) or freed.
     void LayerReleaseMirror(std::unique_ptr<Buffer> mirror);
     /// Pool memory over `keep` bytes, and entries older than a minute, freed (oldest first).

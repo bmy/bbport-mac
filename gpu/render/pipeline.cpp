@@ -17,6 +17,7 @@
 #include "shader/info.h"
 #include "shader/resource.h"
 #include "render/pipeline_cache.h"
+#include "render/driver_pcache.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 
@@ -252,6 +253,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
             },
         .layout = *pipeline_layout,
     };
+    std::shared_lock cache_lock{DriverPcache::CacheMutex()};
     pipeline = CheckPipeline(instance.GetDevice().createComputePipelineUnique(pipeline_cache,
                                                                               pipeline_ci),
                              preloading, "compute");
@@ -581,6 +583,7 @@ GraphicsPipeline::GraphicsPipeline(
         .pDynamicState = &dynamic_info,
         .layout = *pipeline_layout,
     };
+    std::shared_lock cache_lock{DriverPcache::CacheMutex()};
     pipeline = CheckPipeline(device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci),
                              preloading, "graphics");
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_name);

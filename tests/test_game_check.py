@@ -4,6 +4,7 @@ from paths import ROOT
 import contextlib
 import io
 import os
+import shutil
 import struct
 import tempfile
 import unittest
@@ -53,6 +54,8 @@ class GameCheckTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ.pop('BB_SKIP_GAME_CHECK', None)
+        os.environ.pop('BB_UPDATE_DIR', None)
+        os.environ.pop('BB_GAME_DIR', None)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -147,9 +150,99 @@ def tpf_archive(folder, name, textures):
     (folder / f'{name}.tpfbdt').write_bytes(bytes(0x30) + b''.join(blobs))
 
 
+class UpdateGameCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        os.environ.pop('BB_SKIP_GAME_CHECK', None)
+        os.environ.pop('BB_UPDATE_DIR', None)
+        os.environ.pop('BB_GAME_DIR', None)
+        self.base = Path(self.tmp.name) / 'CUSA03173'
+        self.update = Path(self.tmp.name) / 'CUSA03173-UPDATE'
+        for folder in (self.base, self.update):
+            (folder / 'sce_sys').mkdir(parents=True)
+        (self.base / 'sce_sys/param.sfo').write_bytes(param_sfo({'APP_VER': '01.00', 'TITLE_ID': 'CUSA03173'}))
+        (self.update / 'sce_sys/param.sfo').write_bytes(param_sfo({'APP_VER': '01.09', 'TITLE_ID': 'CUSA03173'}))
+        self.base_eboot = fixture()
+        self.update_eboot = bytearray(fixture())
+        self.update_eboot[0x200] ^= 0xff
+        (self.base / 'eboot.bin').write_bytes(self.base_eboot)
+        (self.update / 'eboot.bin').write_bytes(self.update_eboot)
+
+    def shaders(self, folder, data):
+        path = folder / game_check.CHECKED_FOLDER
+        path.mkdir(parents=True, exist_ok=True)
+        (path / 'gxshader.shaderbnd.dcx').write_bytes(data)
+
+    def test_version_and_image_come_from_the_update(self):
+        # Base param.sfo (01.00) is not the version: the update's says 01.09.
+        self.assertEqual(game_check.problem(self.base)[0], 'wrong_eboot')
+        supported = game_check.image_sha256(self.base)
+        self.assertEqual(supported, game_check.image_sha256(self.update))
+        with mock.patch.object(game_check, 'SUPPORTED_IMAGE', supported):
+            self.assertIsNone(game_check.problem(self.base))
+
+    def test_an_explicit_update_path_is_used_and_none_means_no_update(self):
+        with mock.patch.object(game_check, 'SUPPORTED_IMAGE', game_check.image_sha256(self.update)):
+            self.assertIsNone(game_check.problem(self.base, update=self.update))
+        with mock.patch.dict(os.environ, {'BB_UPDATE_DIR': str(self.update)}):
+            self.assertEqual(game_check.problem(self.base, update=None)[0], 'missing_update')
+
+    def test_the_update_shader_replaces_the_game_shader(self):
+        intact = dcx(bytes(range(256)) * 64)
+        packed = bytearray(zlib.compress(os.urandom(4096)))
+        packed[len(packed) // 2:] = packed[:len(packed) - len(packed) // 2]
+        damaged = dcx(os.urandom(4096), bytes(packed))
+        self.shaders(self.base, damaged)
+        with mock.patch.object(game_check, 'SUPPORTED_IMAGE', game_check.image_sha256(self.base)):
+            self.assertEqual(game_check.problem(self.base)[0], 'damaged_files')
+            self.shaders(self.update, intact)
+            self.assertIsNone(game_check.problem(self.base))
+            self.shaders(self.update, damaged)
+            self.assertEqual(game_check.problem(self.base)[0], 'damaged_files')
+
+    def test_texture_pack_from_the_update_and_its_cache(self):
+        self.shaders(self.base, dcx(b'x' * 100))
+        self.shaders(self.update, dcx(b'x' * 100))
+        with mock.patch.object(game_check, 'SUPPORTED_IMAGE', game_check.image_sha256(self.base)):
+            tpf_archive(self.base / 'dvdroot_ps4/map/m24', 'm24_0000', [tpf(512, 512)])
+            tpf_archive(self.update / 'dvdroot_ps4/map/m24', 'm24_0000',
+                        [tpf(8192, 2048, game_check.TEXTURE_PACK_MIN_ENTRY)])
+            cache = Path(self.tmp.name) / 'texture-pack.json'
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(game_check.texture_pack(self.base, cache),
+                                 ('dvdroot_ps4/map/m24/m24_0000.tpfbhd', 8192))
+            tpf_archive(self.update / 'dvdroot_ps4/map/m24', 'm24_0000', [tpf(512, 512)])
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(game_check.texture_pack(self.base, cache))
+
+
+    def test_a_texture_data_file_comes_from_the_update_and_rekeys_the_cache(self):
+        large = game_check.TEXTURE_PACK_MIN_ENTRY
+        archive = Path(self.tmp.name) / 'large'
+        tpf_archive(archive, 'm24_0000', [tpf(8192, 2048, large)])
+        base_map = self.base / 'dvdroot_ps4/map/m24'
+        update_map = self.update / 'dvdroot_ps4/map/m24'
+        base_map.mkdir(parents=True)
+        update_map.mkdir(parents=True)
+        shutil.copy2(archive / 'm24_0000.tpfbhd', base_map / 'm24_0000.tpfbhd')
+        (base_map / 'm24_0000.tpfbdt').write_bytes(bytes(0x30) + dcx(tpf(512, 512, large)))
+        shutil.copy2(archive / 'm24_0000.tpfbdt', update_map / 'm24_0000.tpfbdt')
+        cache = Path(self.tmp.name) / 'texture-pack.json'
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(game_check.texture_pack(self.base, cache),
+                             ('dvdroot_ps4/map/m24/m24_0000.tpfbhd', 8192))
+        # Only the update's .tpfbdt changes: the cache must notice.
+        (update_map / 'm24_0000.tpfbdt').write_bytes(bytes(0x30) + dcx(tpf(512, 512, large)))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(game_check.texture_pack(self.base, cache))
+
+
 class TexturePackTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        os.environ.pop('BB_UPDATE_DIR', None)
+        os.environ.pop('BB_GAME_DIR', None)
         self.game = Path(self.tmp.name)
         self.maps = self.game / 'dvdroot_ps4/map'
         self.large = game_check.TEXTURE_PACK_MIN_ENTRY

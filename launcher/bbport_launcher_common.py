@@ -28,6 +28,7 @@ PORT_DIR = Path(__file__).resolve().parent.parent  # native_probe (or the packag
 sys.path.insert(0, str(PORT_DIR / 'scripts'))
 from mods import discover as discover_mods  # noqa: E402
 import game_check  # noqa: E402
+import game_files  # noqa: E402
 import online  # noqa: E402  (the online module: addresses and the connection test)
 import trophy_list  # noqa: E402  (the Trophies page: what the port keeps in the user folder)
 from patches import external_patches  # noqa: E402
@@ -69,7 +70,7 @@ FSR411_BUILD_ERRORS = {
 # Choices: (label, value). The first entry is the default. Labels are translated when shown.
 UI_LANGUAGES = [("Как в системе", ""), ("Русский", "ru"), ("English", "en"), ("Português (Brasil)", "pt_BR"),
                 ("简体中文", "zh_CN"), ("Français", "fr_FR")]
-UPSCALERS = [("FSR 4", "fsr4"), ("FSR 4.1.1", "fsr411"), ("FSR 3", "fsr3"),
+UPSCALERS = [("FSR 4", "fsr4"), ("FSR 4.1.x", "fsr411"), ("FSR 3", "fsr3"),
              ("FSR 1 (для слабых видеокарт)", "fsr1"), ("DLSS (NVIDIA RTX)", "dlss"),
              ("TAA (нативное сглаживание)", "taa"), ("Выключен", "off")]
 PRESETS = [("Native AA", 0), ("Quality (x1.5)", 1), ("Balanced (x1.7)", 2),
@@ -182,6 +183,7 @@ GAME_VOICE_LANGUAGES = [("Как выберет игра", "auto"), ("English", 
 DEFAULTS = {
     "ui_language": "",
     "game_dir": "" if PACKAGED else str(PORT_DIR.parent / "CUSA03173"),
+    "update_dir": "",
     "user_dir": "",
     "mods_dir": "",
     "mods_enabled": True,
@@ -420,6 +422,11 @@ def game_environment(s):
     """Environment for run.sh from the launcher settings."""
     env = dict(os.environ)
     env["BB_GAME_DIR"] = str(Path(s["game_dir"]).expanduser())
+    # Empty: run.sh/run.py find <game>-UPDATE beside the game (scripts/game_files.py).
+    if s.get("update_dir"):
+        env["BB_UPDATE_DIR"] = str(Path(s["update_dir"]).expanduser())
+    else:
+        env.pop("BB_UPDATE_DIR", None)
     if s["user_dir"]:
         env["BB_USER_DIR"] = s["user_dir"]
     env["BB_MODS_DIR"] = str(Path(s.get("mods_dir") or DATA_DIR / "mods").expanduser())
@@ -474,6 +481,9 @@ def game_environment(s):
         server = s["online_server"].strip() or online.SHADNET_SERVER
         community = online.community_address(s["online_community"])
         env["BB_ONLINE"] = "1"
+        # Online needs the game's online / offline choice: the skip patch opens the menu offline, so
+        # the player signs in to shadNet but never reaches the game server (as the Windows launcher).
+        env["BB_SKIP_NETWORK_CHOICE"] = "0"
         env["BB_SHADNET_SERVER"] = server
         env["BB_SHADNET_WEBAPI"] = online.webapi_setting(s["online_webapi"], server, community)
         env["BB_SHADNET_NPID"] = s["online_npid"].strip()

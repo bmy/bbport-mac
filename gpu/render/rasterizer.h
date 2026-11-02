@@ -598,6 +598,7 @@ private:
         u64 offset;
         u32 size;
         bool is_written;
+        VAddr guest = 0; ///< the game's address it binds (0: not the game's memory)
     };
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
 

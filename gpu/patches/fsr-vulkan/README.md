@@ -9,3 +9,7 @@ patches here to its working tree when they are not applied yet:
   On RADV PHOENIX (Ryzen Z1 Extreme: ROG Ally, Legion Go) it picked one for FSR 3.1's
   device-local resources, and the scene was white or full of colored noise (#85). Also sent to
   FireBurn/FSR-Vulkan#1.
+- `0003-...`: the backend's `ffxVkShaderOverride` (the port's shader recipes replace a pass's
+  SPIR-V) and `ffxVkJobMark` (BB_FG_PROFILE marks) hooks, and the frame interpolation context's
+  BB_FG_PROFILE line. Incremental on top of 0001 and 0002; without it the build links with
+  undefined references to both hooks (#404).

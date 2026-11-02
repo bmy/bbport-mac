@@ -33,6 +33,8 @@
 #include "bbport_sections.h"
 #include "bbport_toggles.h"
 #include "buffers/buffer_cache.h"
+#include "buffers/vram_budget.h"
+#include "buffers/vram_pressure.h"
 #include "memory/dirty_tracker.h"
 #include "common/signal_context.h"
 #include "core/signals.h"
@@ -286,6 +288,27 @@ u64 BufferCache::LayerPromoteOne(u64 first, u64 end, bool domains_on) {
             }
         }
     }
+    // BB_MIRROR_MAX_MB: do not merge neighbours into a mirror that would exceed the cap: each run
+    // past the cap would otherwise make a new capped mirror and copy every valid block of the old
+    // one again, while the old buffer waits for the GPU (up to 2x the cap live). Only when the run
+    // itself fits and the mirrors merely touch it: a run straddling a mirror cannot be cut here.
+    const u64 max_blocks = LayerMaxMirrorBytes() >> block_shift;
+    if (max_blocks != 0 && end - first <= max_blocks && hi - lo > max_blocks) {
+        bool adjacent = true;
+        for (const auto& mirror : touching) {
+            const u64 m_lo = mirror.base >> block_shift;
+            const u64 m_hi = (mirror.base + mirror.size) >> block_shift;
+            if (m_lo < end && m_hi > first) {
+                adjacent = false;
+                break;
+            }
+        }
+        if (adjacent) {
+            lo = first;
+            hi = end;
+            touching.clear();
+        }
+    }
     // Room to grow when a new mirror is made over neighbours (BB_MIRROR_MERGE_GROWTH=0: at the top
     // only, as before): a loader filling an area piece by piece in any order had the mirror made
     // again at every piece (20, 30, 40, 44, 60 MiB within a frame on the 2 GB laptop, 2026-10-26);
@@ -318,11 +341,22 @@ bool BufferCache::LayerMergeAcross(u64 first, u64 end) {
         lo = std::min<u64>(lo, mirror.base >> block_shift);
         hi = std::max<u64>(hi, (mirror.base + mirror.size) >> block_shift);
     }
-    if (hi - lo > (256_MB >> block_shift)) {
-        return false; // read in place, as before domains for ranges over a mirror's reach
+    // Read in place over a mirror's reach, as before domains; and not past BB_MIRROR_MAX_MB.
+    const u64 max_blocks = LayerMaxMirrorBytes() >> block_shift;
+    const u64 merge_limit = max_blocks != 0 ? std::min<u64>(256_MB >> block_shift, max_blocks)
+                                            : (256_MB >> block_shift);
+    if (hi - lo > merge_limit) {
+        return false;
     }
     const VAddr start = lo << block_shift;
     const u64 bytes = (hi - lo) << block_shift;
+    if (!LayerPooledFor(bytes) &&
+        layer_mirror_retry.Blocked(BbStats::gpu_frames.load(std::memory_order_relaxed))) {
+        return false; // no driver allocation during the retry wait
+    }
+    if (!LayerRoomFor(bytes)) {
+        return false; // read in place this time; the runs are already in VRAM, merge later
+    }
     BbStats::mirror_new_reason = 1;
     auto merged = LayerNewMirror(start, bytes);
     BbStats::mirror_new_reason = 0;
@@ -366,10 +400,6 @@ u64 BufferCache::LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
         touching[0].size == ((hi - lo) << block_shift)) {
         target = static_cast<Buffer*>(touching[0].owner);
     } else {
-        if (!LayerRoomFor((hi - lo) << block_shift)) {
-            promote_candidates.Add({first, end});
-            return 0;
-        }
         // A new mirror over all of it; the old ones' valid blocks are copied into it and they
         // go once the GPU is past the commands recorded so far. One that grows (it takes in a
         // mirror it meets) gets room above it for as much again, up to LayerGrowthBlocks: a
@@ -378,6 +408,22 @@ u64 BufferCache::LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
         // at once; streaming areas did the same while playing).
         const VAddr start = lo << block_shift;
         const u64 bytes = (hi - lo) << block_shift;
+        // Every promotion path (bindings, write traps, copyback) goes through here when it needs
+        // a new mirror: after one found no room in VRAM, no driver allocation is attempted until
+        // the retry frame. A size class already in the pool needs none and is not held back. The
+        // runs stay candidates and are read in place meanwhile.
+        const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
+        if (!LayerPooledFor(bytes) && layer_mirror_retry.Blocked(frame)) {
+            BbStats::mirror_deferred.fetch_add(1, std::memory_order_relaxed);
+            BbStats::mirror_copies_waiting.store(true, std::memory_order_relaxed);
+            promote_candidates.Add({first, end});
+            return 0;
+        }
+        if (!LayerRoomFor(bytes)) {
+            layer_mirror_retry.Failed(frame);
+            promote_candidates.Add({first, end});
+            return 0;
+        }
         if (static const bool trace = bb_env("BB_MIRROR_TRACE") != nullptr; trace) {
             u64 old_bytes = 0;
             for (const auto& t : touching) {
@@ -448,12 +494,27 @@ u64 BufferCache::LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
     return bytes;
 }
 
+u64 BufferCache::LayerMaxMirrorBytes() {
+    // BB_MIRROR_MAX_MB (0: no cap): a sixteenth of the port's usable VRAM budget, kept between
+    // 128 MiB and 2 GiB (about 448 MiB on an 8 GB card, whose budget reserves 1/8 for the
+    // system). Growth doubled a mirror each time it met a run (448 -> 576 -> 640 MiB in a frame
+    // on the 8 GB card); one allocation of hundreds of MiB is also what VMA moved to system
+    // memory. A single run larger than this is still not split (that needs cutting a run).
+    static const u64 max_bytes = [this] {
+        const char* env = bb_env("BB_MIRROR_MAX_MB");
+        const s64 forced = env && *env ? s64(std::strtoull(env, nullptr, 10)) : s64(-1);
+        return VramBudget::MirrorMaxBytes(instance.GetTotalMemoryBudget(), forced);
+    }();
+    return max_bytes;
+}
+
 u64 BufferCache::LayerGrowthEnd(u64 lo, u64 hi) {
     // BB_LAYER_MIRROR_GROWTH_MB (64; 0: none): the most room a growing mirror gets above it.
     static const u64 growth_bytes = [] {
         const char* env = bb_env("BB_LAYER_MIRROR_GROWTH_MB");
         return (env && *env ? std::strtoull(env, nullptr, 10) : 64ull) << 20;
     }();
+    const u64 max_mirror_bytes = LayerMaxMirrorBytes();
     const u64 extra = std::min(hi - lo, growth_bytes >> block_shift);
     if (extra == 0) {
         return hi;
@@ -471,7 +532,8 @@ u64 BufferCache::LayerGrowthEnd(u64 lo, u64 hi) {
     if (!prefix) {
         return hi;
     }
-    return std::min(end, hi + (prefix->size >> block_shift));
+    const u64 grown = std::min(end, hi + (prefix->size >> block_shift));
+    return VramBudget::MirrorGrowthCap(lo, hi, grown, max_mirror_bytes >> block_shift);
 }
 
 static std::array<std::atomic<u64>, 8> layer_demoted_bytes{};
@@ -579,43 +641,78 @@ u64 MirrorPoolCap(u64 budget) {
 }
 } // namespace
 
+bool BufferCache::LayerPooledFor(u64 bytes) const {
+    if (MirrorPoolCap(instance.GetTotalMemoryBudget()) == 0) {
+        return false;
+    }
+    const u64 size_class = MirrorSizeClass(bytes);
+    const auto it = mirror_pool.lower_bound(size_class);
+    return it != mirror_pool.end() && it->first <= size_class + size_class / 4;
+}
+
 bool BufferCache::LayerRoomFor(u64 bytes) {
-    // BB_MIRROR_ALLOC_PERCENT (0 = no check, the default): a mirror that would take our device
-    // memory past this share of the driver's current budget waits. OFF: measured on the 2 GB laptop
-    // the memory calls were ~5 % of the long frames, and with 92 the working set (live 1.6 GB of
-    // 1.75) sat at the limit, thousands of promotions waited and frames got longer (20.8 % over
-    // 40 ms against 7-8 %, 2026-10-26). Allocating past the budget made WDDM page
-    // other memory out inside the allocation call: 300-900 MiB allocated in a frame took the frame
-    // 150-300 ms on the GTX 1050 laptop (2026-10-25).
-    static const u64 percent = [] {
+    // BB_MIRROR_ALLOC_PERCENT: a mirror that would take our device memory past this share of
+    // the driver's current budget waits. Unset: no percentage cap on any card (0, as before the
+    // 4 GB memory work), but a mirror larger than what the driver's budget leaves is still not
+    // attempted: without a required DEVICE_LOCAL VMA used to move it to system memory instead
+    // (2026-10-29, 576 MiB read over PCIe, 60 -> 20 FPS until the area reloaded). After an
+    // allocation actually ran out of VRAM the reactive path pauses new copies on every card
+    // (RecentlyExhausted), without a standing cap. An explicit BB_MIRROR_ALLOC_PERCENT=N brings
+    // the old measured trade-off back on the cards it is set for: at 92 % on the 2 GB laptop
+    // thousands of promotions waited and 20.8 % of frames ran over 40 ms against 7-8 %
+    // (2026-10-26). Allocating past the budget made WDDM page other memory out inside the
+    // allocation call: 300-900 MiB allocated in a frame took the frame 150-300 ms on the GTX 1050
+    // laptop (2026-10-25).
+    static const s64 forced = [] {
         const char* env = bb_env("BB_MIRROR_ALLOC_PERCENT");
-        return env && *env ? std::strtoull(env, nullptr, 10) : 0ull;
+        return env && *env ? s64(std::strtoull(env, nullptr, 10)) : s64(-1);
     }();
-    if (percent == 0 || !instance.CanReportMemoryUsage() || instance.IsIntegrated()) {
+    if (!instance.CanReportMemoryUsage() || instance.IsIntegrated()) {
         return true;
     }
     const u64 size_class = MirrorSizeClass(bytes);
-    if (const auto it = mirror_pool.lower_bound(size_class);
-        it != mirror_pool.end() && it->first <= size_class + size_class / 4) {
+    if (LayerPooledFor(bytes)) {
         return true; // made again from a pooled one: no new memory
     }
-    const u64 budget = instance.GetDeviceMemoryBudgetNow();
-    const u64 live = BbStats::device_alloc_bytes.load(std::memory_order_relaxed) -
-                     BbStats::device_free_bytes.load(std::memory_order_relaxed);
-    if (budget == 0 || live + size_class <= budget / 100 * percent) {
+    const u64 percent = VramBudget::MirrorAllocPercent(instance.GetTotalMemoryBudget(), forced);
+    // An allocation that ran out of VRAM (any resource): no new copies for a few seconds, so the
+    // next ones wait instead of pushing the driver over again, on every card size. live includes
+    // retired mirrors and queued frees: their memory is still allocated.
+    if (VramPressure::RecentlyExhausted()) {
+        BbStats::mirror_copies_waiting.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    // The driver's count of what is in the heaps this GPU uses (images, copies, staging, other
+    // programs): retired mirrors and queued frees are still allocated there. Not the VMA
+    // allocation counter: that includes system-memory fallbacks and would starve the copies on a
+    // card whose VRAM is free. One query pair a second per recording thread (the driver calls are
+    // not free, and on a small card this path runs for every new mirror).
+    thread_local u32 queried_second = ~0u;
+    thread_local u64 budget = 0, live = 0;
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (now != queried_second) {
+        queried_second = now;
+        budget = instance.GetDeviceMemoryBudgetNow();
+        live = instance.GetDeviceMemoryUsage();
+    }
+    // With no percentage configured the driver's whole current budget is the ceiling: the check
+    // is only there to leave the allocation to a later frame instead of failing it (and logging
+    // a "VRAM full" fallback) now.
+    const u64 limit = percent != 0 ? percent : 100;
+    if (VramBudget::MirrorFits(live, size_class, budget, limit)) {
         return true;
     }
     static std::atomic<u64> deferred{0};
     static std::atomic<u32> printed{0};
     deferred.fetch_add(1, std::memory_order_relaxed);
+    BbStats::mirror_deferred.fetch_add(1, std::memory_order_relaxed);
     BbStats::mirror_copies_waiting.store(true, std::memory_order_relaxed);
-    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
     if (now - printed.load(std::memory_order_relaxed) >= 10) {
         printed.store(now, std::memory_order_relaxed);
         std::printf("Layer memory: %llu mirrors of copies to VRAM waited for room (live %llu MiB + %llu "
                     "MiB over %u%% of %llu MiB)\n",
                     (unsigned long long)deferred.exchange(0), (unsigned long long)(live >> 20),
-                    (unsigned long long)(size_class >> 20), unsigned(percent),
+                    (unsigned long long)(size_class >> 20), unsigned(limit),
                     (unsigned long long)(budget >> 20));
     }
     return false;
@@ -630,45 +727,82 @@ std::unique_ptr<Buffer> BufferCache::LayerNewMirror(VAddr start, u64 bytes) {
             auto mirror = std::move(it->second.first);
             mirror_pool_bytes -= it->first;
             mirror_pool.erase(it);
-            mirror->cpu_addr = start;
-            mirror->size_bytes = bytes;
-            ++mirror_pool_reuses;
-            return mirror;
+            // A pooled one was device-local when retired; if an older/other path put one in
+            // system memory, it is not reused (LayerReleaseMirror keeps those out of the pool).
+            if (!mirror->IsDeviceLocal()) {
+                BbStats::mirror_not_device_local.fetch_add(1, std::memory_order_relaxed);
+                mirror_free_queue.push_back(std::move(mirror));
+                LayerDrainMirrorFrees();
+            } else {
+                mirror->cpu_addr = start;
+                mirror->size_bytes = bytes;
+                ++mirror_pool_reuses;
+                layer_mirror_retry.Succeeded();
+                return mirror;
+            }
         }
         ++mirror_pool_misses;
     }
-    // BB_MIRROR_VRAM_ONLY=1: VRAM or none (VMA puts "mirrors" in system memory when VRAM is full).
-    // Off by default: VMA's budget check refused them at 1.5-1.65 GB of a 1.77-1.83 GB budget on
-    // the 2 GB laptop, the geometry was read over the bus and the game fell to 8-29 FPS (2026-10-26).
-    static const bool system_ok = !bb_env_on("BB_MIRROR_VRAM_ONLY");
-    std::optional<VramOnlyScope> vram_only;
-    if (!system_ok) {
-        vram_only.emplace();
-    }
+    // Mirrors only ever in VRAM: a copy in system memory is read over the same PCIe bus as the
+    // game's memory, with a copy to spare (2026-10-29: a 576 MiB mirror there held 60 -> 20 FPS
+    // until the area reloaded). VramOnlyScope sets requiredFlags DEVICE_LOCAL, so when there is
+    // no room the allocation fails (Buffer::Valid false) instead of VMA silently taking the next
+    // best memory type (its budget check for this allocation failed and its AUTO_PREFER_DEVICE
+    // fallback loop prefers a host-visible type). The run is read in place and LayerPromoteInto
+    // queues it again; layer_mirror_retry keeps the retries frames apart.
+    VramOnlyScope vram_only;
     auto mirror = std::make_unique<Buffer>(instance, start, size_class, MemoryType::DeviceLocal,
                                            fmt::format("bbport mirror {:#x}+{:#x}", start, bytes));
     if (!mirror->Valid()) {
         static std::atomic<u64> refused{0};
         static std::atomic<u32> printed{0};
         refused.fetch_add(1, std::memory_order_relaxed);
+        BbStats::mirror_no_room.fetch_add(1, std::memory_order_relaxed);
+        layer_mirror_retry.Failed(BbStats::gpu_frames.load(std::memory_order_relaxed));
+        VramPressure::NoteOutOfMemory();
         const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
         if (now - printed.load(std::memory_order_relaxed) >= 10) {
             printed.store(now, std::memory_order_relaxed);
-            std::printf("Layer memory: %llu mirrors not made: no room in VRAM (read in place)\n",
-                        (unsigned long long)refused.exchange(0));
+            u64 vma_live = 0, vma_budget = 0;
+            Vulkan::VmaDeviceBudget(vma_live, vma_budget);
+            const u64 driver_live = instance.GetDeviceMemoryUsage();
+            const u64 driver_budget = instance.GetDeviceMemoryBudgetNow();
+            std::printf("Layer memory: %llu mirrors not made: no room in VRAM (read in place); "
+                        "Vulkan %llu of %llu MiB, driver %llu of %llu MiB\n",
+                        (unsigned long long)refused.exchange(0),
+                        (unsigned long long)(vma_live >> 20), (unsigned long long)(vma_budget >> 20),
+                        (unsigned long long)(driver_live >> 20),
+                        (unsigned long long)(driver_budget >> 20));
         }
+        return nullptr;
+    }
+    if (!mirror->IsDeviceLocal()) {
+        // Required DEVICE_LOCAL makes this impossible; do not use a system-memory copy if a
+        // driver/allocator still returns one.
+        BbStats::mirror_not_device_local.fetch_add(1, std::memory_order_relaxed);
+        layer_mirror_retry.Failed(BbStats::gpu_frames.load(std::memory_order_relaxed));
+        std::printf("Layer memory: a mirror of %llu MiB came back outside VRAM; read in place\n",
+                    (unsigned long long)(size_class >> 20));
         return nullptr;
     }
     mirror->alloc_bytes = size_class;
     BbStats::mirror_new_bytes.fetch_add(size_class, std::memory_order_relaxed);
     BbStats::mirror_new_by[BbStats::mirror_new_reason].fetch_add(size_class, std::memory_order_relaxed);
     mirror->size_bytes = bytes;
+    layer_mirror_retry.Succeeded();
     return mirror;
 }
 
 void BufferCache::LayerReleaseMirror(std::unique_ptr<Buffer> mirror) {
     const u64 alloc = mirror->alloc_bytes ? mirror->alloc_bytes : mirror->SizeBytes();
     const u64 cap = MirrorPoolCap(instance.GetTotalMemoryBudget());
+    if (!mirror->IsDeviceLocal()) {
+        // Never kept for reuse: a mirror in system memory is not a mirror (LayerNewMirror).
+        BbStats::mirror_not_device_local.fetch_add(1, std::memory_order_relaxed);
+        mirror_free_queue.push_back(std::move(mirror));
+        LayerDrainMirrorFrees();
+        return;
+    }
     if (cap == 0 || alloc > cap || VramPromotionsPaused()) {
         mirror_free_queue.push_back(std::move(mirror)); // freed a few a frame
         LayerDrainMirrorFrees();
@@ -735,8 +869,58 @@ void BufferCache::LayerTrimMirrorPool(u64 keep) {
     }
 }
 
+void BufferCache::LayerRetireSystemMirrors() {
+    // A mirror is a copy read instead of the game's memory: one in system memory is that read
+    // over the same PCIe bus plus a copy (2026-10-29: 576 MiB there, 60 -> 20 FPS until the
+    // area reloaded). New mirrors cannot land there (VramOnlyScope in LayerNewMirror); this
+    // second line of defence moves any that did (old caches, other allocation paths) back in
+    // place, and a later promotion copies the blocks to VRAM again when it has room.
+    std::vector<VAddr> system;
+    for (const auto& [start, mirror] : layer_mirrors) {
+        if (!mirror->IsDeviceLocal()) {
+            system.push_back(start);
+        }
+    }
+    for (const VAddr start : system) {
+        const auto it = layer_mirrors.find(start);
+        if (it == layer_mirrors.end()) {
+            continue;
+        }
+        const u64 size = it->second->SizeBytes();
+        const u64 first = start >> block_shift, end = (start + size) >> block_shift;
+        BbStats::mirror_system_demoted.fetch_add(1, std::memory_order_relaxed);
+        std::printf("Layer memory: mirror %#llx+%llu MiB in system memory: moved back in place\n",
+                    (unsigned long long)start, (unsigned long long)(size >> 20));
+        if (Layer().AnyValid(first, end)) {
+            LayerDemote(first, end, true, 4); // what the GPU wrote comes back too
+        } else {
+            Layer().RemoveMirror(start);
+            auto node = layer_mirrors.extract(start);
+            if (!node.empty()) {
+                BbStats::residency_alloc_bytes.fetch_sub(size, std::memory_order_relaxed);
+                layer_retired.push_back({std::move(node.mapped()), scheduler.CurrentTick()});
+            }
+            LayerRepublish(first, end); // paged bindings find the game's memory
+            ++layer_generation;
+        }
+        layer_mirror_born.erase(start);
+    }
+    // The gauge the 5 s `Memory:` and 10 s `Layer memory:` lines print (normally 0).
+    u64 bytes = 0;
+    u32 count = 0;
+    for (const auto& [start, mirror] : layer_mirrors) {
+        if (!mirror->IsDeviceLocal()) {
+            bytes += mirror->SizeBytes();
+            ++count;
+        }
+    }
+    BbStats::mirror_system_bytes.store(bytes, std::memory_order_relaxed);
+    BbStats::mirror_system_count.store(count, std::memory_order_relaxed);
+}
+
 void BufferCache::LayerMaintain() {
     LayerProcessTraps();
+    LayerRetireSystemMirrors();
     // Pooled mirrors: all freed while VRAM is short, else those past the cap or a minute old.
     if (static u32 pool_second = 0;
         BbStats::coarse_second.load(std::memory_order_relaxed) != pool_second) {
@@ -818,13 +1002,20 @@ void BufferCache::LayerMaintain() {
     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
     if (now - printed >= 10) {
         printed = now;
-        u64 mirror_bytes = 0, asset_total = 0;
+        u64 mirror_bytes = 0, asset_total = 0, system_bytes = 0;
+        size_t system_count = 0;
         for (const auto& range : asset_bytes) {
             asset_total += range.end - range.start;
         }
         for (const auto& [start, mirror] : layer_mirrors) {
             mirror_bytes += mirror->SizeBytes();
+            if (!mirror->IsDeviceLocal()) {
+                system_bytes += mirror->SizeBytes();
+                ++system_count;
+            }
         }
+        BbStats::mirror_system_bytes.store(system_bytes, std::memory_order_relaxed);
+        BbStats::mirror_system_count.store(u32(system_count), std::memory_order_relaxed);
         std::printf("Layer memory: promoted runs in domains %llu, over a neighbour %llu, in none %llu;"
                     " in none by 64 MiB of address (MiB):",
                     (unsigned long long)layer_domain_runs[0].load(),
@@ -837,10 +1028,15 @@ void BufferCache::LayerMaintain() {
             }
         }
         std::printf("\n");
-        std::printf("Layer memory: %llu MiB valid in VRAM, %zu mirrors of %llu MiB (%zu retired); "
-                    "loaded data %llu MiB; vkQueueBindSparse: %llu calls, %llu ranges; write traps hit %llu\n",
+        std::printf("Layer memory: %llu MiB valid in VRAM, %zu mirrors of %llu MiB (%zu retired, "
+                    "%zu in system memory: %llu MiB); %llu not made (no room in VRAM), %llu "
+                    "promotions deferred; loaded data %llu MiB; vkQueueBindSparse: %llu calls, "
+                    "%llu ranges; write traps hit %llu\n",
                     (unsigned long long)(Layer().ValidBytes() >> 20), layer_mirrors.size(),
                     (unsigned long long)(mirror_bytes >> 20), layer_retired.size(),
+                    system_count, (unsigned long long)(system_bytes >> 20),
+                    (unsigned long long)BbStats::mirror_no_room.load(std::memory_order_relaxed),
+                    (unsigned long long)BbStats::mirror_deferred.load(std::memory_order_relaxed),
                     (unsigned long long)(asset_total >> 20),
                     (unsigned long long)arena_bind_calls.load(),
                     (unsigned long long)arena_bind_ranges.load(), (unsigned long long)LayerTrapFaults());
@@ -1118,6 +1314,11 @@ u64 BufferCache::LayerCompactMirrors(u64 wanted) {
         const char* env = bb_env("BB_MIRROR_COMPACT_AGE");
         return env && *env ? u32(std::strtoul(env, nullptr, 10)) : 30u;
     }();
+    // Compaction makes mirrors; after one found no room, wait like the promotions do (it is called
+    // from every binding through LayerYieldToImages, and each attempt would extend the wait).
+    if (layer_mirror_retry.Blocked(BbStats::gpu_frames.load(std::memory_order_relaxed))) {
+        return 0;
+    }
     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
     const u64 critical = BbStats::gc_critical_bytes.load(std::memory_order_relaxed);
     const bool emergency =
@@ -1161,6 +1362,18 @@ u64 BufferCache::LayerCompactMirrors(u64 wanted) {
         if (old_size - remade < MinWaste) {
             continue; // its waste lies between valid blocks: copies for nothing
         }
+        // BB_MIRROR_MAX_MB: one new mirror per valid run, but runs longer than the cap are cut
+        // into cap-sized mirrors (each copied from the old buffer, same total bytes).
+        const u64 max_blocks = LayerMaxMirrorBytes() >> block_shift;
+        if (max_blocks != 0) {
+            std::vector<std::pair<u64, u64>> cut;
+            for (const auto& [a, b] : segments) {
+                for (u64 at = a; at < b; at += max_blocks) {
+                    cut.emplace_back(at, std::min(b, at + max_blocks));
+                }
+            }
+            segments.swap(cut);
+        }
         // The new mirrors first: without room in VRAM for all of them this one stays as it is.
         std::vector<std::unique_ptr<Buffer>> made;
         for (const auto& [a, b] : segments) {
@@ -1173,7 +1386,7 @@ u64 BufferCache::LayerCompactMirrors(u64 wanted) {
             made.push_back(std::move(mirror));
         }
         if (made.size() != segments.size()) {
-            continue;
+            break; // no room: LayerNewMirror set the retry wait; do not try the next mirror
         }
         auto node = layer_mirrors.extract(start);
         Buffer* old_buffer = node.mapped().get();

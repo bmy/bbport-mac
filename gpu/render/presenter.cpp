@@ -12,6 +12,7 @@
 
 #include <vk_mem_alloc.h>
 
+#include "bbport_frame_rate.h"
 #include "bbport_game_menu.h"
 #include "bbport_overlay.h"
 #include "bbport_timeline.h"
@@ -236,6 +237,10 @@ void Presenter::ReleaseFrame(Frame* frame) {
 
 Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
+    // VMA refreshes the driver's heap budget once a frame (VK_EXT_memory_budget), so the
+    // allocations of this frame check against the current budget.
+    instance.SetCurrentFrameIndex(
+        static_cast<u32>(BbStats::frame_number.load(std::memory_order_relaxed)));
     BbTimeline::Note(BbTimeline::PipeTask, 4, draw_scheduler.CurrentTick());
     // Scaled upscaler presets: the output-size display buffer drawn by the port.
     TemporalUpscaler::Display display{};
@@ -657,6 +662,14 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
     const u32 generated = blank ? 0 : std::min(frame->interp_count, Frame::MaxInterp);
     if (!blank) {
         LowLatency::Get().SetGeneratedPresents(generated != 0);
+        // The frame rate limit counts the frames shown: the game's pacer runs at the limit over
+        // the frames generated per game frame, for every frame generation provider.
+        u32 per_game_frame = 0;
+        if (FrameGeneration* generation = rasterizer->GetUpscaler().GetFrameGeneration();
+            generation && generation->Wanted()) {
+            per_game_frame = generation->WantedCount();
+        }
+        BbFrameRate::SetGenerationFrames(int(per_game_frame));
     }
     LowLatency::Get().ApplySettings(); // the menu's mode to the driver (cheap when unchanged)
     // Frame generation: the generated frames first, evenly spaced over the interval between

@@ -30,7 +30,7 @@ enum : std::uint64_t {
     DeferredUploads = 256,
     AccessMemo = 512, ///< retired (the access tracker merges ranges itself)
     TextureBindingMemo = 1024,
-    CoarseReadTracking = 2048,
+    CoarseReadTracking = 2048, ///< set: buffer reads tracked by 4 KiB pages (before 2026-10-29)
     PreparedResources = 4096,
     DrawPreparation = 8192,
     DeferredStreamCopies = 16384,
@@ -248,6 +248,13 @@ inline std::atomic<std::uint64_t> gc_critical_bytes{0};
 /// Copies of loaded blocks wait for VRAM (BufferCache::VramPromotionsPaused with candidates): only
 /// then the texture collector makes room for the mirrors under their floor.
 inline std::atomic<bool> mirror_copies_waiting{false};
+/// Layer mirrors, in the logs since 2026-10-30 (a 576 MiB mirror found in system memory there):
+/// bytes/count of mirrors outside DEVICE_LOCAL (must stay 0; the second line of defence demotes
+/// them), mirrors that could not be made for lack of VRAM, promotions put back for a later frame,
+/// and mirrors moved out of system memory.
+inline std::atomic<std::uint64_t> mirror_system_bytes{0}, mirror_no_room{0}, mirror_deferred{0},
+    mirror_system_demoted{0}, mirror_not_device_local{0};
+inline std::atomic<std::uint32_t> mirror_system_count{0};
 /// MiB the driver's VRAM budget for the game is below the most seen this session (other programs
 /// took video memory: browsers with hardware acceleration, video players, overlays); the FPS
 /// readout shows it from 150 MiB on.

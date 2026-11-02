@@ -6,8 +6,10 @@ The game's files are prepared (scripts/prepare.py, link_libc.py, link_modules.py
 content_profile.py, patches.py) into out/, then bin/bb-probe.exe runs the original eboot. Everything
 the port writes lives next to it (portable): bbport.ini, user/ (saves), out/, logs/.
 
-Environment: BB_GAME_DIR (the game's folder, with eboot.bin), BB_DATA_DIR (writable folder for the
-port's files; default: this folder), BB_FPS (uncap, 90, 60, 30), BB_SAVE_LOG=1 (frame statistics
+Environment: BB_GAME_DIR (the game's folder, with eboot.bin), BB_UPDATE_DIR (its update folder:
+eboot.bin and sce_module may come from it; default: <game>-UPDATE beside the game), BB_DATA_DIR
+(writable folder for the port's files; default: this folder), BB_FPS (uncap, 90, 60, 30),
+BB_SAVE_LOG=1 (frame statistics
 in logs/ too), and the BB_* variables of run.sh. The launcher (launcher/bbport_launcher_win.py)
 calls run() in its own process when frozen into Bloodborne.exe, so no Python is installed.
 """
@@ -26,6 +28,7 @@ PORT_DIR = Path(getattr(sys, '_MEIPASS', '')) if getattr(sys, 'frozen', False) e
 PACKAGE_DIR = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else PORT_DIR
 SCRIPTS = PACKAGE_DIR / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
+import game_files
 
 
 def script(name, *args):
@@ -236,10 +239,18 @@ def run(extra_args=(), env=None, on_line=None):
         log(f'Test settings ({test_env.name}): ' + ' '.join(f'{key}={env[key]}' for key in test_keys))
     try:
         game = Path(env.get('BB_GAME_DIR') or PACKAGE_DIR.parent / 'CUSA03173')
-        if not (game / 'eboot.bin').is_file():
-            log(f'No eboot.bin in {game} (choose the game folder in the launcher).')
+        if not game_files.GameFiles(game, env=env).is_file('eboot.bin'):
+            log(f'No eboot.bin in {game} or its update folder (choose the game folder in the launcher).')
             return 1
         original_game = game  # the game's own files (shader recipes read program code there)
+        # The runtime finds the update folder beside the game the user chose, not beside run.py's
+        # merged mod view (--app0). Absolute (not resolved: a symlinked folder keeps its update
+        # beside the link) and the same path for the scripts and the probe, whatever their cwd.
+        env['BB_GAME_DIR'] = os.path.abspath(env.get('BB_GAME_DIR') or game)
+        # The launcher's empty update folder removes BB_UPDATE_DIR: the scripts below read this
+        # process's environment, the probe reads `env`, and both must see the same update.
+        if 'BB_UPDATE_DIR' not in env:
+            os.environ.pop('BB_UPDATE_DIR', None)
         os.environ.update(env)  # the scripts read BB_* from the environment
         game = Path(script('mods.py', game, '--out', out, '--mods-dir', env.get('BB_MODS_DIR', data / 'mods'),
                            '--config', env.get('BB_MODS_CONFIG', data / 'mods.json'),

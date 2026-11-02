@@ -41,7 +41,9 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
 /* commit: a save file opened for writing is written to a temporary copy (temp), which replaces
  * the file (commit) in one rename when closed: a crash or a kill mid-save leaves the old file. */
 typedef struct { int used, host, dirty; Listing *dir; size_t position; char path[512]; char *commit, *temp; } File;
-typedef struct { char guest[64]; char host[512]; } Mount;
+/* update: the game's update (patch) folder, whose files take the place of the game's (issue #397);
+ * empty when the game is one folder. Directories are listed from both. */
+typedef struct { char guest[64]; char host[512]; char update[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
@@ -74,11 +76,13 @@ int runtime_file_mount(const char *guest,const char *host) {
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
         snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);
+        mounts[i].update[0]=0;
         pthread_mutex_unlock(&lock); return 0;
     }
     if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
     snprintf(mounts[mount_count].guest,64,"%s",guest);
     snprintf(mounts[mount_count].host,512,"%s",host);
+    mounts[mount_count].update[0]=0;
     ++mount_count;
     if (save_path(guest)) remove_stale_temps(host,0);
     pthread_mutex_unlock(&lock);
@@ -117,11 +121,52 @@ int runtime_savedata_active_slot(char *dir, size_t size) {
     pthread_mutex_unlock(&slot_lock);
     return slot;
 }
+/* The update folder: BB_UPDATE_DIR, or a folder beside the game's (CUSA03173-UPDATE, ...). */
+static int find_update_dir(const char *app0,char *out,size_t size) {
+    const char *env=bb_env("BB_UPDATE_DIR");
+    struct stat s;
+    if (env && *env) {
+        if (strlen(env)>=size) {
+            fprintf(stderr,"Runtime: BB_UPDATE_DIR is too long; the game's own files are used\n");
+            return 0;
+        }
+        if (!stat(env,&s) && S_ISDIR(s.st_mode)) { snprintf(out,size,"%s",env); return 1; }
+        fprintf(stderr,"Runtime: BB_UPDATE_DIR=%s is not a folder; the game's own files are used\n",env);
+        return 0;
+    }
+    /* BB_GAME_DIR is the game the user chose; app0 may be run.py's mod overlay in out/. */
+    const char *setting=bb_env("BB_GAME_DIR");
+    const char *root=setting && *setting ? setting : app0;
+    char game[512];
+    snprintf(game,sizeof(game),"%s",root ? root : "");
+    size_t n=strlen(game);
+    while (n>1 && game[n-1]=='/') game[--n]=0;
+    static const char *const suffixes[]={"-UPDATE","-update","-patch","-PATCH","-Patch"};
+    for (size_t i=0;i<sizeof(suffixes)/sizeof(*suffixes);++i) {
+        char candidate[600];
+        if ((size_t)snprintf(candidate,sizeof(candidate),"%s%s",game,suffixes[i])>=sizeof(candidate)) continue;
+        if (!stat(candidate,&s) && S_ISDIR(s.st_mode) && strlen(candidate)<size) { snprintf(out,size,"%s",candidate); return 1; }
+    }
+    return 0;
+}
+static void set_update(const char *guest,const char *update) {
+    pthread_mutex_lock(&lock);
+    for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
+        snprintf(mounts[i].update,sizeof(mounts[i].update),"%s",update);
+        break;
+    }
+    pthread_mutex_unlock(&lock);
+}
 void runtime_file_configure(const char *app0,const char *user) {
-    char path[600];
+    char path[600], update[512];
     snprintf(user_root,sizeof(user_root),"%s",user);
     runtime_file_mount("/app0",app0);
     runtime_file_mount("/hostapp",app0);
+    if (find_update_dir(app0,update,sizeof(update))) {
+        set_update("/app0",update);
+        set_update("/hostapp",update);
+        printf("Runtime: update overlay %s: its files take the place of the game's\n",update);
+    }
     runtime_remote_configure(app0);
     const char *writable[]={"temp0","download0","data"};
     mkdir(user,0755);
@@ -131,6 +176,29 @@ void runtime_file_configure(const char *app0,const char *user) {
         char guest[32]; snprintf(guest,sizeof(guest),"/%s",writable[i]);
         runtime_file_mount(guest,path);
     }
+}
+/* The update's copy of a guest path under `prefix`, or the game's when `update_exists` is 0.
+ * Pure (no file system): the caller checks that the update's file exists. */
+static int overlay_path(const char *guest,const char *prefix,const char *base,const char *update,
+                        int update_exists,char *out,size_t size) {
+    const size_t n=strlen(prefix);
+    if (strncmp(guest,prefix,n) || (guest[n] && guest[n]!='/')) return ENOENT;
+    const char *root=update_exists ? update : base;
+    if ((size_t)snprintf(out,size,"%s%s",root,guest+n)>=size) return ENAMETOOLONG;
+    return 0;
+}
+/* Both host paths of a guest path, for a directory listing: 0 when it is not under an overlay. */
+static int overlay_paths(const char *guest,char *base,size_t base_size,char *update,size_t update_size) {
+    int found=0;
+    pthread_mutex_lock(&lock);
+    for (size_t i=0;i<mount_count;++i) {
+        const Mount *m=&mounts[i];
+        if (!m->update[0]) continue;
+        if (!overlay_path(guest,m->guest,m->host,m->update,0,base,base_size) &&
+            !overlay_path(guest,m->guest,m->host,m->update,1,update,update_size)) { found=1; break; }
+    }
+    pthread_mutex_unlock(&lock);
+    return found;
 }
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
 static int translate(const char *guest,char *out,size_t size) {
@@ -148,7 +216,13 @@ static int translate(const char *guest,char *out,size_t size) {
     }
     int result=0;
     if (!m) result=ENOENT;
-    else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
+    else {
+        char candidate[1024];
+        if (m->update[0] && !overlay_path(buffer,m->guest,m->host,m->update,1,candidate,sizeof(candidate)) &&
+            !access(candidate,F_OK)) {
+            if ((size_t)snprintf(out,size,"%s",candidate)>=size) result=ENAMETOOLONG;
+        } else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
+    }
     pthread_mutex_unlock(&lock);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     /* BB_FILE_TRACE=1: every guest path the game opens, stats or checks (mods, missing files). */
@@ -231,6 +305,54 @@ static Listing *list_directory(const char *path) {
     }
     closedir(d);
     return l;
+}
+static int listing_find(const Listing *l,const char *name) {
+    for (size_t i=0;i<l->count;++i)
+        if (!strcasecmp(l->names+l->offsets[i],name)) return (int)i;
+    return -1;
+}
+/* The update's files shadow the game's by name (case-insensitively, as the PS4's file system
+ * does); the game keeps the files the update does not have. */
+static Listing *merge_listings(Listing *update,Listing *base) {
+    if (!update) return base;
+    if (!base) return update;
+    Listing *l=calloc(1,sizeof(*l));
+    if (!l) { free_listing(base); return update; } /* the update's files only */
+    const size_t capacity=update->count+base->count;
+    size_t names=0;
+    for (size_t i=0;i<update->count;++i) names+=strlen(update->names+update->offsets[i])+1;
+    for (size_t i=0;i<base->count;++i) names+=strlen(base->names+base->offsets[i])+1;
+    l->offsets=capacity ? malloc(capacity*sizeof(size_t)) : NULL;
+    l->types=capacity ? malloc(capacity) : NULL;
+    l->names=names ? malloc(names) : NULL;
+    if ((capacity && (!l->offsets || !l->types)) || (names && !l->names)) {
+        free_listing(l); free_listing(base); return update; /* the update's files only */
+    }
+    size_t bytes=0;
+    const Listing *sources[2]={update,base};
+    for (int s=0;s<2;++s) for (size_t i=0;i<sources[s]->count;++i) {
+        const char *name=sources[s]->names+sources[s]->offsets[i];
+        if (listing_find(l,name)>=0) continue;
+        size_t n=strlen(name)+1;
+        memcpy(l->names+bytes,name,n);
+        l->offsets[l->count]=bytes;
+        l->types[l->count]=sources[s]->types[i];
+        ++l->count; bytes+=n;
+    }
+    free_listing(update); free_listing(base);
+    return l;
+}
+/* A game directory: the update's entries first, then the game's own (merged). */
+static Listing *game_listing(const char *guest,const char *path) {
+    char normalized[1024], base[1024], update[1024];
+    const char *absolute=guest;
+    if (guest[0]!='/') {
+        snprintf(normalized,sizeof(normalized),"/app0/%s",guest);
+        absolute=normalized;
+    }
+    if (!overlay_paths(absolute,base,sizeof(base),update,sizeof(update))) return list_directory(path);
+    Listing *merged=merge_listings(list_directory(update),list_directory(base));
+    return merged ? merged : list_directory(path);
 }
 static void convert_stat(const struct stat *s,GuestStat *g) {
     memset(g,0,sizeof(*g));
@@ -469,6 +591,15 @@ int runtime_file_host_path(const char *guest,char *out,size_t size) {
     if (access(out,F_OK)!=0 && !fix_case(out)) return ENOENT;
     return runtime_remote_fetch(out);
 }
+/* The update's and the game's folders for a guest path: consumers that read several files of one
+ * folder (trophies) look there in that order. 0, or ENOENT when there is no update (issue #397). */
+int runtime_file_host_dirs(const char *guest,char *update,size_t update_size,char *base,size_t base_size) {
+    char u[1024], b[1024];
+    if (!overlay_paths(guest,b,sizeof(b),u,sizeof(u))) return ENOENT;
+    if ((size_t)snprintf(update,update_size,"%s",u)>=update_size ||
+        (size_t)snprintf(base,base_size,"%s",b)>=base_size) return ENAMETOOLONG;
+    return 0;
+}
 static int64_t do_open(const char *guest,int flags,int mode) {
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
@@ -501,7 +632,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     }
     struct stat s;
     Listing *dir=NULL;
-    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
+    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=game_listing(guest,path);
     pthread_mutex_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }

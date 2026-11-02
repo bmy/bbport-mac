@@ -214,6 +214,13 @@ private:
     enum class Status { Done, Wait };
     enum class Step { Next, Moved, Wait };
 
+public:
+    /// BB_CP_FASTPATH: Off (the regular walk), On (batched register packets and padding),
+    /// Verify (On, every packet also applied the regular way and the results compared).
+    enum class CpFastPath : u8 { Off, On, Verify };
+    static CpFastPath FastPathMode();
+
+private:
     struct Queue {
         std::mutex mutex;
         std::deque<std::unique_ptr<Work>> works;
@@ -239,6 +246,9 @@ private:
     void BeginGraphics(Work& work);
     void EndGraphics(Work& work);
     Step Graphics(Work& work, Level& level, const u32* packet, u32 body_words);
+    /// BB_CP_FASTPATH: consumes the run of filler, NOP and register-only packets at
+    /// `level.at`; false when the packet there needs the regular walk (it is left untouched).
+    bool FastPackets(Work& work, Level& level, CpFastPath mode);
     Status RunConstantEngine(Work& work);
     void SetContextRegHints(const u32* body, u32 body_words);
     void Draw(Level& level, Op op, const u32* packet, u32 body_words);

@@ -141,6 +141,20 @@ static void PrintMemory() {
                 (unsigned long long)(BbStats::gc_trigger_bytes.load() >> 20),
                 (unsigned long long)BbStats::gc_freed_images.exchange(0),
                 (unsigned long long)BbStats::gc_kept_images.exchange(0));
+    // Mirrors are VRAM-only (layer/buffer_cache_layer.cpp): a system-memory one is read over
+    // PCIe for nothing, and no-room refusals/repeated promotions show why a copy is missing.
+    const u64 mirror_system = BbStats::mirror_system_bytes.load(std::memory_order_relaxed);
+    const u64 mirror_no_room = BbStats::mirror_no_room.load(std::memory_order_relaxed);
+    const u64 mirror_deferred = BbStats::mirror_deferred.load(std::memory_order_relaxed);
+    const u64 mirror_demoted = BbStats::mirror_system_demoted.load(std::memory_order_relaxed);
+    if (mirror_system != 0 || mirror_no_room != 0 || mirror_deferred != 0 || mirror_demoted != 0) {
+        std::printf("Layer mirrors: %llu MiB in system memory in %u (must be 0); %llu not made "
+                    "(no room in VRAM), %llu promotions deferred, %llu moved out of system memory\n",
+                    (unsigned long long)(mirror_system >> 20),
+                    static_cast<unsigned>(BbStats::mirror_system_count.load(std::memory_order_relaxed)),
+                    (unsigned long long)mirror_no_room, (unsigned long long)mirror_deferred,
+                    (unsigned long long)mirror_demoted);
+    }
 }
 
 namespace {

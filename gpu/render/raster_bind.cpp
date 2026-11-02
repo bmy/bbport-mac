@@ -776,7 +776,7 @@ void Rasterizer::ResetBindings(bool is_compute) {
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }
-    for (const auto [buffer, offset, size, is_written] : bound_buffers) {
+    for (const auto [buffer, offset, size, is_written, guest] : bound_buffers) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
         const auto write_flag =
@@ -789,6 +789,11 @@ void Rasterizer::ResetBindings(bool is_compute) {
             if (is_written && !paged_writes_known) {
                 buffer_cache.DropWriteShadows();
             }
+            continue;
+        }
+        if (guest != 0) {
+            runtime.AccessGuestBuffer(buffer, offset, size, dst_stage,
+                                      vk::AccessFlagBits2::eShaderRead | write_flag, guest);
             continue;
         }
         runtime.AccessBuffer(buffer, offset, size, dst_stage,
@@ -1011,7 +1016,8 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
         // A read after reads needs no barrier: every one here ended the render pass and drained
         // the GPU (G-buffer passes cut ~45 times a frame, the GPU idle at lower power; Old
         // Yharnam 2026-10-28). Experiment bit 64: always, as before.
-        needs_barrier |= desc.is_written || runtime.HasPendingWrites() ||
+        needs_barrier |= desc.is_written ||
+                         runtime.PagedReadNeedsBarrier(address, vsharp.GetSize()) ||
                          BbToggle::Experiment(64);
         return;
     }
@@ -1048,10 +1054,26 @@ void Rasterizer::BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::
     // BB_LAYER_MEMORY: a huge binding may end at the end of its guest chunk's buffer.
     buffer_infos.emplace_back(buffer->Handle(), offset_aligned,
                               std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
-    bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+    bound_buffers.emplace_back(buffer, offset, size, desc.is_written, address);
     if (desc.is_written) {
         // Raw storage-buffer writes can also make an aliased cached image stale.
         texture_cache.InvalidateMemoryFromGPU(address, size);
+    }
+    // BB_BARRIER_WHY=hash (diagnostics): the bindings that make that shader's draws wait.
+    static const u64 barrier_why = [] {
+        const char* env = bb_env("BB_BARRIER_WHY");
+        return env ? std::strtoull(env, nullptr, 16) : 0ull;
+    }();
+    if (barrier_why && stage.pgm_hash == barrier_why && !needs_barrier) {
+        static u32 told = 0;
+        const bool w = runtime.IsBufferAccessed(buffer, offset, size, false);
+        const bool r = desc.is_written && runtime.IsBufferAccessed(buffer, offset, size, true);
+        if ((w || r) && told++ < 40) {
+            std::printf("Barrier why %016llx: slot %u %#llx+%llu %s: after a %s (buffer %p+%llu)\n",
+                        (unsigned long long)stage.pgm_hash, slot, (unsigned long long)address,
+                        (unsigned long long)size, desc.is_written ? "written" : "read",
+                        w ? "write" : "read", (const void*)buffer, (unsigned long long)offset);
+        }
     }
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
 }

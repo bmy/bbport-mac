@@ -205,6 +205,9 @@ struct Image {
     u8 resident_level = 0;
     u64 lru_id{};
     u64 hash{};
+    /// A GPU-written image's guest bytes when it became MaybeCpuDirty (its pages given up): the
+    /// collector compares them before it writes the GPU's data back (TextureCache::KeepsGpuData).
+    u64 maybe_dirty_hash{};
 
 private:
     static Common::IncrementalIdProvider<u64> next_uid;

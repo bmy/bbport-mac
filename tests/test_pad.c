@@ -19,6 +19,10 @@ int runtime_memory_low_info(uintptr_t address, int *prot, uintptr_t *end) { (voi
 int bbgpu_video_active(void) { return 0; }
 int bbgpu_world_active(void) { return 1; }
 unsigned long long bbgpu_world_us(void) { return 0; }
+void bbgpu_frame_counters(uint64_t *frames, uint64_t *draws) {
+    if (frames) *frames=0;
+    if (draws) *draws=0;
+}
 int bbgpu_video_skip(void) { return 0; }
 int bbgpu_free_camera(void) { return 0; }
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) { (void)pad_buffer; (void)reads; }

@@ -20,6 +20,7 @@ in
 pkgs.mkShell {
   packages = with pkgs; [
     gcc gnumake cmake ninja pkg-config python3 binutils
+    python3Packages.pillow python3Packages.numpy  # playtest image checks, tests/test_playtest.py
     vulkan-headers vulkan-loader sdl3
     # GPU library (gpu/): shadPS4 video core dependencies
     ffmpeg-headless boost fmt magic-enum robin-map xxhash vulkan-memory-allocator glslang spirv-cross xbyak zydis spirv-headers miniz libx11 libxcb libxau xorgproto wayland alsa-lib

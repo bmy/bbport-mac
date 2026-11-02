@@ -11,6 +11,25 @@ thread_local sigjmp_buf* runtime_fault_recover = nullptr;
 uint32_t runtime_disabled_optimizations = 0;
 uint64_t runtime_experiment_bits = 0;
 uint64_t runtime_tsc_frequency() { return 1000000000; }
+// The runtime's memory entry points the GPU library gained since (no guest: never reached, or
+// registrations that do nothing here).
+void* runtime_extra_direct_map(uint64_t, uint64_t) { std::abort(); }
+const char* runtime_file_user_dir() { return "."; }
+void* runtime_low_map(size_t, int) { std::abort(); }
+int runtime_memory_commit(uint64_t, uint64_t) { std::abort(); }
+int runtime_memory_commit_ahead(uint64_t, uint64_t) { std::abort(); }
+int runtime_memory_decommit(uint64_t, uint64_t) { std::abort(); }
+int runtime_memory_deferred(uint64_t*, uint64_t*) { return 0; }
+void runtime_memory_discard_direct(uint64_t, uint64_t) {}
+void runtime_memory_note_pinned(uint64_t, uint64_t) {}
+int runtime_memory_pool_fd() { return -1; }
+void runtime_memory_set_grow(void*) {}
+void runtime_memory_set_guest_chunk_free(void (*)(uint64_t, uint64_t)) {}
+void runtime_memory_set_guest_chunk_private(void*) {}
+void runtime_memory_set_guest_lazy(int) {}
+void runtime_memory_set_host_only_allocations(uint64_t) {}
+void runtime_memory_trap_stats(void*) {}
+int runtime_savedata_active_slot(char*, size_t) { return -1; }
 int runtime_file_translate(const char*, char*, size_t) { std::abort(); }
 uint64_t runtime_memory_clamp(uintptr_t, uint64_t) { std::abort(); }
 uint64_t runtime_process_time_us() { return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }

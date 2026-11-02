@@ -25,6 +25,7 @@
 #include "cp/command_processor.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
+#include "buffers/vram_pressure.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "vulkan/instance.h"
@@ -927,6 +928,10 @@ bool BufferCache::VramPromotionsPaused() {
     // most once a second (the query goes to the driver).
     if (!instance.CanReportMemoryUsage()) {
         return false;
+    }
+    // An allocation out of VRAM: no new copies for a few seconds while the caches make room.
+    if (VramPressure::RecentlyExhausted()) {
+        return true;
     }
     static const u64 percent = [] {
         const char* v = bb_env("BB_VRAM_PROMOTE_PERCENT");

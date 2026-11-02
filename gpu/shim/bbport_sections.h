@@ -54,6 +54,9 @@ enum Id : std::uint32_t {
     ARingSharp,    ///< its V# reads and range clamps
     ARingNote,     ///< its pending read notes (NotePendingRead)
     ADecode,       ///< decoding a whole submission (everything of stage A)
+    CParse,        ///< stage A: one packet (or fast-path batch) of the graphics walk
+    CRegs,         ///< stage A: its register writes (fast path: the whole batch)
+    CDispatch,     ///< stage A: CommandProcessor::Graphics (the packet's switch)
     Count,
 };
 inline constexpr const char* Names[Count] = {
@@ -65,6 +68,7 @@ inline constexpr const char* Names[Count] = {
     "motion hash", "motion gate", "motion index", "motion prepare",
     "A: draw", "A: pipeline", "A: prepared", "A: post", "A: ring", "A: ring checks",
     "A: ring copy", "A: ring sharp", "A: ring note", "A: decode",
+    "A: parse", "A: registers", "A: dispatch",
 };
 inline std::array<std::atomic<std::uint64_t>, Count> cycles{};
 /// Constant buffers stage A looked at and bytes it copied into the ring (with the sections).

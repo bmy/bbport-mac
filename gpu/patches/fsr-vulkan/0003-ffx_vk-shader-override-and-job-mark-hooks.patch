@@ -1,0 +1,89 @@
+From: deadinside <aa1372944@gmail.com>
+Subject: [PATCH] ffx_vk: shader override and job-mark hooks, BB_FG_PROFILE line
+
+bbport needs two hooks the FSR-Vulkan backend did not have: ffxVkShaderOverride
+replaces a pass's SPIR-V with the port's own (the shader recipes), and
+ffxVkJobMark marks each compute job for BB_FG_PROFILE. The frame interpolation
+context also prints the shader variant it picks under BB_FG_PROFILE.
+
+Without this patch libbbgpu.so links with undefined references to
+ffxVkShaderOverride and ffxVkJobMark (#404). It is incremental on top of
+0001 and 0002 and applies to the clean c64f093 submodule.
+---
+diff --git a/upstream/ffx-1.1.4/sdk/src/backends/vk/ffx_vk.cpp b/upstream/ffx-1.1.4/sdk/src/backends/vk/ffx_vk.cpp
+index 5d7dbcf..169b178 100644
+--- a/upstream/ffx-1.1.4/sdk/src/backends/vk/ffx_vk.cpp
++++ b/upstream/ffx-1.1.4/sdk/src/backends/vk/ffx_vk.cpp
+@@ -3359,6 +3359,13 @@ VkSamplerAddressMode FfxGetAddressModeVK(const FfxAddressMode& addressMode)
+     }
+ }
+ 
++/* bbport: replaces a pass's SPIR-V (same resources and bindings): returns true and sets
++ * words/size to use them instead of the packaged blob. Null: the packaged blobs. */
++extern "C" bool (*ffxVkShaderOverride)(uint32_t effect, uint32_t pass, uint32_t permutationOptions,
++                                       const uint32_t** words, size_t* size);
++bool (*ffxVkShaderOverride)(uint32_t effect, uint32_t pass, uint32_t permutationOptions,
++                            const uint32_t** words, size_t* size) = nullptr;
++
+ FfxErrorCode CreatePipelineVK(FfxInterface* backendInterface,
+     FfxEffect effect,
+     FfxPass pass,
+@@ -3738,6 +3745,15 @@ FfxErrorCode CreatePipelineVK(FfxInterface* backendInterface,
+     shaderModuleCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+     shaderModuleCreateInfo.pCode = (uint32_t*)shaderBlob.data;
+     shaderModuleCreateInfo.codeSize = shaderBlob.size;
++    {
++        const uint32_t* words = nullptr;
++        size_t size = 0;
++        if (ffxVkShaderOverride && ffxVkShaderOverride(uint32_t(effect), uint32_t(pass), permutationOptions, &words, &size))
++        {
++            shaderModuleCreateInfo.pCode = words;
++            shaderModuleCreateInfo.codeSize = size;
++        }
++    }
+ 
+     if (backendContext->vkFunctionTable.vkCreateShaderModule(backendContext->device, &shaderModuleCreateInfo, nullptr, &shaderModule) != VK_SUCCESS) {
+         return FFX_ERROR_BACKEND_API_ERROR;
+@@ -3855,6 +3871,10 @@ FfxErrorCode ScheduleGpuJobVK(FfxInterface* backendInterface, const FfxGpuJobDes
+     return FFX_OK;
+ }
+ 
++/* bbport: called before each compute job's dispatch (BB_FG_PROFILE marks); null: nothing. */
++extern "C" void (*ffxVkJobMark)(uint32_t x, uint32_t y, uint32_t z);
++void (*ffxVkJobMark)(uint32_t x, uint32_t y, uint32_t z) = nullptr;
++
+ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
+                                          FfxGpuJobDescription* job,
+                                          VkCommandBuffer       vkCommandBuffer,
+@@ -4092,6 +4112,11 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
+             backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, pipelineLayout->staticBufferUavSet, 1, &effectContext.bindlessBufferUavDescriptorSet, 0, nullptr);
+     }
+     
++    // bbport (BB_FG_PROFILE): a timestamp before each job, named by the hook.
++    if (ffxVkJobMark)
++        ffxVkJobMark(job->computeJobDescriptor.dimensions[0], job->computeJobDescriptor.dimensions[1],
++                     job->computeJobDescriptor.dimensions[2]);
++
+     // Dispatch (or dispatch indirect)
+     if (job->computeJobDescriptor.pipeline.cmdSignature)
+     {
+diff --git a/upstream/ffx-1.1.4/sdk/src/components/frameinterpolation/ffx_frameinterpolation.cpp b/upstream/ffx-1.1.4/sdk/src/components/frameinterpolation/ffx_frameinterpolation.cpp
+index b8f48c0..8ed8de6 100644
+--- a/upstream/ffx-1.1.4/sdk/src/components/frameinterpolation/ffx_frameinterpolation.cpp
++++ b/upstream/ffx-1.1.4/sdk/src/components/frameinterpolation/ffx_frameinterpolation.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ // This file is part of the FidelityFX SDK.
+ //
+ // Copyright (C) 2024 Advanced Micro Devices, Inc.
+@@ -284,6 +286,9 @@ static FfxErrorCode createPipelineStates(FfxFrameInterpolationContext_Private* c
+ 
+     // Work out what permutation to load.
+     uint32_t contextFlags = context->contextDescription.flags;
++    if (getenv("BB_FG_PROFILE")) // bbport: which shader variants frame interpolation uses
++        printf("FG profile: interpolation fp16 %d wave %u-%u wave64 %d lut %d shader model %#x\n", int(supportedFP16),
++               waveLaneCountMin, waveLaneCountMax, int(canForceWave64), int(useLut), unsigned(capabilities.maximumSupportedShaderModel));
+ 
+     // Set up pipeline descriptor (basically RootSignature and binding)
+     auto CreateComputePipeline = [&](FfxPass pass, const wchar_t* name, FfxPipelineState* pipeline) -> FfxErrorCode {

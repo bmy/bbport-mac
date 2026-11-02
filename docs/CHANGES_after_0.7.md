@@ -2,6 +2,34 @@
 
 Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborne_pc/releases/tag/0.7), for the next release.
 
+- **Buffer-cache guards** (from SrShadowy/bloodborne_pc `d390bb2` by SrShadowy): a zero-size
+  binding no longer wraps `device_addr + size - 1` and reads past the arena page table; a binding
+  over more than two 4 GiB pages or past the table logs (rate-limited) and takes the stream-buffer fallback
+  instead of asserting. `EnsureResident` also accepts a null arena.
+- **Frame-generation motion gate** (from SrShadowy/bloodborne_pc `a5bdf0c` by SrShadowy): motion
+  vectors are selected with a spatial upscaler when frame generation is on, and a draw whose bone
+  palette stays the same while its object moves (`Anchor::Moved`) counts as moving. The
+  `vk_object_motion.cpp` hunk that removed the `object_motion`/`UpscalerOff` check was not taken.
+- **Secondary shadow contexts** (from bloodborne-mac/bloodborne-runtime `e8e14a3` by Pablo Souza):
+  a render context with an owner at +0x1b90 keeps dynamic shadows off; re-enabling them there left
+  its GX worker without a shadow context.
+- **Driver-rejected graphics pipelines** (from bloodborne-mac/bloodborne-runtime `332a775` by Pablo
+  Souza): a failed `vkCreateGraphicsPipelines` logs (rate-limited) and its draws are skipped
+  instead of asserting; the rejected key is not written to the pipeline store, so the next start
+  does not reuse it. Cached entries the driver rejects still rebuild the cache.
+- **SRT walker null tables** (from ayozetr/bloodborne_linux `4a001fa5` by ayozetr and
+  nick24051998): a table pointer the game leaves null zeroes its subtree in the flattened buffer
+  instead of faulting once per draw (2068 loads across 37 shaders in Ebrietas on the author's run).
+- **Compute clear only on a matching format** (from godlyfast/bloodborne_pc `006fa719` by Tim):
+  `IsComputeImageClear` no longer replaces the game's clear shader when the cached image was made
+  in another format (the SSR mask after a load: R8G8B8A8Unorm written as R32Sfloat bits smeared
+  the world). Unmapped formats run the shader too; experiment bit 262144 restores the old path
+  (bit 512 is ShadowGpuWrites in the same number).
+- **Two-page guest arena at start** (from GoncaloLobo0/bloodborne_pc_win `568c68b8` by
+  Lobastico000): the 8 GiB arena over the guest base's first two 4 GiB pages is made in the
+  constructor (arena memory model), so the common first straddling binding does not migrate
+  one-page arenas mid-game.
+
 - **Brazilian Portuguese launcher**: 85 strings the pt_BR translation was missing (PR #156 by
   AyrtonSanabio); the rest still falls back to English.
 - **`BB_FAULT_WAIT=1`** (Linux): a fatal fault or a GPU-library assertion keeps the process

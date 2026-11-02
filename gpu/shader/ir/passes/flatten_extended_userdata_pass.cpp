@@ -339,10 +339,12 @@ public:
             // The pointer itself was not copied.
             return;
         }
-        if (!PushTable(table_off_dw)) {
+        Xbyak::Label null_table, table_done;
+        if (!PushTable(table_off_dw, null_table)) {
             LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
             return;
         }
+        const u16 first_slot = next_slot;
         OffsetReads* const reads = ReadsThrough(table);
         ASSERT(reads);
         // Contiguous in the guest table, contiguous in the flat buffer.
@@ -366,6 +368,20 @@ public:
                 Visit(off_dw, read);
             }
         }
+        // Based on ayozetr/bloodborne_linux@4a001fa5 (from nick24051998's change in
+        // Supermedo/bloodborne-port@257d6bbf): a table the game left null is no fault; its whole
+        // subtree reads zero. The slots are known only after the recursive walk above, so the
+        // null path (and its rep stosd over first_slot..next_slot) follows it.
+        c.jmp(table_done, Xbyak::CodeGenerator::T_NEAR);
+        c.L(null_table);
+        if (const u32 count = next_slot - first_slot; count != 0) {
+            c.lea(rdi, ptr[rsi + (u32(first_slot) << 2)]);
+            c.mov(ecx, count);
+            c.xor_(eax, eax);
+            c.rep();
+            c.stosd();
+        }
+        c.L(table_done);
         c.pop(rdi);
     }
 
@@ -375,8 +391,9 @@ private:
         return it != pointer_reads.end() ? &it->second : nullptr;
     }
 
-    /// Saves the current table and loads the 48-bit pointer at `off_dw` of it.
-    bool PushTable(const IR::Value& off_dw) {
+    /// Saves the current table and loads the 48-bit pointer at `off_dw` of it. A null pointer
+    /// jumps to `null_ptr` (the table's subtree reads zero).
+    bool PushTable(const IR::Value& off_dw, Xbyak::Label& null_ptr) {
         c.push(rdi);
         if (off_dw.IsImmediate()) {
             c.mov(rdi, ptr[rdi + (off_dw.U32() << 2)]);
@@ -390,7 +407,8 @@ private:
             c.mov(rdi, ptr[rdi + r10]);
         }
         c.mov(r10, 0xFFFFFFFFFFFFULL);
-        c.and_(rdi, r10);
+        c.and_(rdi, r10); // ZF: the table pointer is null
+        c.jz(null_ptr, Xbyak::CodeGenerator::T_NEAR);
         return true;
     }
 

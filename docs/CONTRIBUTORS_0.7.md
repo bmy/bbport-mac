@@ -25,6 +25,18 @@ addresses, from the PRs' authors).
 | archive bbport-vbao | redditor69 (Discord) | GT-VBAO |
 | SrShadowy/bloodborne_pc `testing` | SrShadowy, Teefpyre | play-time carry, hit collector cap, CharaId guard, light grid option, video skip, touchpad, mouse X invert, shader catalog, BBSC 0.0.2 relay and Linux fixes |
 
+## After 0.7 (next release)
+
+| Work | Author | What |
+|---|---|---|
+| SrShadowy/bloodborne_pc `d390bb2` | SrShadowy | BufferCache: zero-size bindings and out-of-range arena pages take the stream fallback instead of reading past `address_space` |
+| SrShadowy/bloodborne_pc `a5bdf0c` | SrShadowy | frame generation: motion vectors with a spatial upscaler, and object motion while the bone palette stays the same (`Anchor::Moved`) |
+| bloodborne-mac/bloodborne-runtime `e8e14a3` | Pablo Souza | secondary render contexts keep dynamic shadows off (their GX worker has no shadow context) |
+| bloodborne-mac/bloodborne-runtime `332a775` | Pablo Souza | a graphics pipeline the driver rejects skips its draws instead of stopping the game; the rejected key is not saved |
+| ayozetr/bloodborne_linux `4a001fa5` | ayozetr, nick24051998 | SRT walker: a null table zeroes its subtree without a fault |
+| godlyfast/bloodborne_pc `006fa719` | Tim | compute-clear replacement only when the image's create format matches the shader's target |
+| GoncaloLobo0/bloodborne_pc_win `568c68b8` | Lobastico000 | the guest's two-page arena is made at start, not during play |
+
 ## Earlier releases (0.4 – 0.6)
 
 | Work | Author | What | Release |

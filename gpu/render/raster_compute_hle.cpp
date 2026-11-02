@@ -7,6 +7,7 @@
 
 #include "render/raster_internal.h"
 #include "shim/bb_env.h"
+#include "bbport_clear_format.h"
 
 namespace Vulkan {
 
@@ -261,6 +262,18 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     if ((!one_layer && image.info.guest_size != target.GetSize()) ||
         image.info.num_bits != bits || image.info.props.is_depth) {
         return RejectClear(++reason, cs.dim_x);
+    }
+    // vkCmdClearColorImage writes the color in the image's create format, and the image found may
+    // have been created in another one of the same size (R32Sfloat where the game now writes
+    // R8G8B8A8Unorm: the SSR mask smeared the world after a load). Only the format the shader
+    // writes is replaced; otherwise the shader runs. Experiment 262144 restores the old path.
+    using BbClearFormat::Verdict;
+    const vk::Format requested =
+        GcnToVk::TrySurfaceFormat(target.GetDataFmt(), target.GetNumberFmt());
+    const Verdict verdict = BbClearFormat::Decide(
+        requested, image.info.pixel_format, BbToggle::Experiment(BbClearFormat::AllowMismatch));
+    if (verdict != Verdict::Replace && verdict != Verdict::ReplaceMismatch) {
+        return RejectClear(7, cs.dim_x); // the shader runs, as with BB_HLE_OFF=4
     }
     const auto* color = reinterpret_cast<const float*>(value.base_address);
     const vk::ClearValue clear{

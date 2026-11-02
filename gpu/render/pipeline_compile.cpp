@@ -142,7 +142,10 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         }
     }
     const auto it = graphics_pipelines.find(prepared.key);
-    return it != graphics_pipelines.end() ? it->second.get() : nullptr;
+    // A pipeline the driver rejected has no handle: no pipeline, the draw is skipped (332a775).
+    return it != graphics_pipelines.end() && it->second && it->second->Handle()
+               ? it->second.get()
+               : nullptr;
 }
 
 void PipelineCache::NoteDrawTarget(const Gcn::Regs& regs) {
@@ -191,6 +194,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     }
     if (const auto found = graphics_pipelines.find(sel.graphics_key);
         found != graphics_pipelines.end()) {
+        // A pipeline the driver rejected has no handle: no pipeline, the draw is skipped. It
+        // stays in the map, so the same key is not compiled again (332a775).
+        if (!found->second || !found->second->Handle()) {
+            return nullptr;
+        }
         if (fast && fast != found->second.get() && remembered_mismatches++ < 16) {
             std::printf("Pipeline selection check: remembered %p, full selection %p\n",
                         (const void*)fast, (const void*)found->second.get());
@@ -252,7 +260,13 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                                               sel.graphics_key, *pipeline_cache, sel.infos,
                                               sel.runtime_infos, sel.fetch_shader, sel.modules,
                                               sdata, false);
-    PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
+    // Only a pipeline the driver made goes into the persistent cache: preloading a rejected key
+    // would reject it again and discard the whole shader cache (332a775, e8e14a3).
+    if (slot && slot->Handle()) {
+        PipelineStore::SaveGraphics(sel.graphics_key, pipeline_hash, sdata);
+    } else {
+        return nullptr; // kept in the map, so the draw is skipped at once from now on
+    }
     sel.fetch_shader.reset();
     return slot.get();
 }
@@ -330,20 +344,22 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
 
 const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
                                                       PendingPipeline& job) {
-    if (!job.saved) {
+    if (!job.saved && job.pipeline && job.pipeline->Handle()) {
         PipelineStore::SaveGraphics(key, std::hash<GraphicsPipelineKey>{}(key), job.sdata);
     }
     auto& slot = graphics_pipelines[key];
     if (!job.pipeline && slot) {
         // The job produced nothing: the pipeline the game made meanwhile stays.
-        return slot.get();
+        return slot->Handle() ? slot.get() : nullptr;
     }
     if (slot && slot.get() != job.pipeline.get()) {
         // Replaced: remembered selections may name the old pipeline.
         ForgetRemembered();
     }
     slot = std::move(job.pipeline);
-    return slot.get();
+    // 332a775: a driver-rejected pipeline has no handle; the cache returns none and the draw is
+    // skipped. The empty slot stays, so the key is not compiled again.
+    return slot && slot->Handle() ? slot.get() : nullptr;
 }
 
 bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indirect) {

@@ -109,6 +109,19 @@ int main() {
     assert(!swapped.Moving(weapon, 3, {9, 0, 0, true})); // another weapon: camera motion
     swapped.NextFrame();
     assert(swapped.Moving(weapon, 4, {9.1f, 0, 0, true})); // the same one, moving
+    // a5bdf0c: the object moved while its palette stayed the same (a rider, a carried corpse):
+    // that is motion, but only when its anchor is still near (else another object took its place).
+    History moved_same_palette(1024);
+    moved_same_palette.NextFrame();
+    moved_same_palette.Moving(weapon, 7, {1, 0, 0, true});
+    moved_same_palette.NextFrame();
+    assert(moved_same_palette.Moving(weapon, 7, {1.1f, 0, 0, true}));
+    moved_same_palette.NextFrame();
+    assert(!moved_same_palette.Moving(weapon, 7, {1.1f, 0, 0, true}));
+    moved_same_palette.NextFrame();
+    assert(!moved_same_palette.Moving(weapon, 8, {9, 0, 0, true})); // jumped: another object
+    moved_same_palette.NextFrame();
+    assert(!moved_same_palette.Moving(weapon, 8, {9, 0, 0, false})); // no anchor: as before
     assert(ClassifyBuffer(864) == BufferRole::Other && ClassifyBuffer(416) == BufferRole::Other);
     assert(ClassifyBuffer(96) == BufferRole::SmallSkeleton &&
            ClassifyBuffer(384) == BufferRole::SmallSkeleton);

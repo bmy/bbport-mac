@@ -57,6 +57,9 @@ namespace VideoCore {
 
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
                                  bool in_place) {
+    if (!arena) {
+        return; // d390bb2: GetArena refused the range; the binding takes the fallback
+    }
     BB_SECTION(EnsureResident);
     NoteUse(first_block << block_shift, (last_block - first_block + 1) << block_shift);
     if (maintained_epoch != packet_epoch) {

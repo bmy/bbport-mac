@@ -101,7 +101,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (243)
+## Tuning (244)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -156,6 +156,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_FIXED_ARENA` | =1 / 0: force the fixed arena on or off (tests) |
 | `BB_FIX_CHARA_ID` | =0: without the character id guard fix |
 | `BB_FIX_HIT_COLLECTOR` | =0: without the hit collector overflow fix |
+| `BB_FIX_ONLINE_EVENT` | =0: without the online event guard (an event without data) |
 | `BB_FIX_PLAY_TIME` | =0: without the play time fix at high frame rates |
 | `BB_FLIP_AHEAD` | =N (default 1, 0 off): the buffer shown before a flip goes back to the game that many flips early |
 | `BB_FLIP_RATE` | =N: the flip rate the game asks for replaced (0: every vblank; games without frame rate hooks) |
@@ -351,7 +352,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (292)
+## Diagnostics (295)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -380,7 +381,9 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_CE_STATS` | =1: what the constant engine's dumps feed |
 | `BB_CE_WAIT_LOG` | set: constant engine waits that were not satisfied |
 | `BB_CE_WATCH` | =hex address: constant RAM dumps and WRITE_DATA packets over that address |
+| `BB_CLOTH_DAMPING` | =0: cloth damping and time-corrected Verlet as the frame's, not as at 60/30 FPS |
 | `BB_CLOTH_STIFFNESS` | =value: cloth stiffness bound at any frame rate |
+| `BB_CLOTH_TIME` | =0: the cloth's and plants' step follows the frame's time at once, not a steady one |
 | `BB_COMPILE_TRACE` | =1: every shader and pipeline compiled during the session |
 | `BB_CONSTRAM_WAIT_LOG` | set: constant RAM dumps that waited for the GPU, sampled |
 | `BB_COPY_SHADER_TRACE` | set: the copy shader's buffers every 2 s |
@@ -412,6 +415,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_DYNAMIC_STATE_ALWAYS` | =1: all dynamic state set again at every draw |
 | `BB_DYNSTATE_CHECK` | =1: the scissor each command buffer really has, and who set it |
 | `BB_EFFECT_DUMP` | set: the game's effect options objects every 10 s |
+| `BB_EFFECT_TIME` | =0: effects step by the frame's time, not in whole 1/60 s steps |
 | `BB_EXPERIMENT_CYCLE` | =bits,bits,...:seconds: the experiment bits step through the list, over and over (test builds) |
 | `BB_EXP_BARRIER_ALL` | set (experiment): a full memory barrier before every draw and dispatch |
 | `BB_EXP_BARRIER_TARGET` | =hex address (experiment): a full barrier before each draw into that target |

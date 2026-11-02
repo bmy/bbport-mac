@@ -34,6 +34,22 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
   constructor (arena memory model), so the common first straddling binding does not migrate
   one-page arenas mid-game.
 
+- **Cloth, plants and effects at high frame rates** (from ayozetr's fork: `850c7869` and
+  `a9f292a7` by ayozetr, ethan and nick24051998, GPL-2.0-or-later files, rewritten as hooks): the
+  cloth's and plants' step is a steady time (it follows the frame's at most 5 % a frame and never
+  exceeds 1/30 s), the cloth's damping is per second as at 60 FPS, and a frame's first Verlet step
+  is time-corrected, so capes and dresses no longer flutter or get kicked by a stutter. The
+  effects get whole 1/60 s steps from an accumulator instead of the measured frame time, and a
+  frame without a whole step skips the update, so their particles no longer pile up above 60 FPS
+  (Ebrietas' ground rumbling). Our stiffness-per-solve fix stays; the fork's bend-stiffness
+  correction is not taken: both reduce the same effective cloth stiffness by about 30/fps (the
+  inverse of the frame rate's ratio to 30 FPS), so applying both would scale it twice.
+  `BB_CLOTH_TIME=0`, `BB_CLOTH_DAMPING=0` and `BB_EFFECT_TIME=0` restore the frame's time.
+- **Online event without data**: the game's case 0 copied a string from an event's data without
+  checking it and crashed on The Hunter's Dream after an `ss.info` timeout (guest 0x1eb56b7); an
+  event with no data now takes the unknown-event path ("could not"). From ayozetr's fork
+  `eec77ba2` by ayozetr and ethan (GPL-2.0-or-later); `BB_FIX_ONLINE_EVENT=0` turns it off.
+
 - **Brazilian Portuguese launcher**: 85 strings the pt_BR translation was missing (PR #156 by
   AyrtonSanabio); the rest still falls back to English.
 - **`BB_FAULT_WAIT=1`** (Linux): a fatal fault or a GPU-library assertion keeps the process
@@ -231,6 +247,24 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
   `profile.bin` и несовпадение версий сообщаются, а не молчаливый 0; шейдерные архивы ищутся в
   `dvdroot_ps4/shader`, `shader/` или самой папке, `eboot.bin` — до двух уровней выше; `run.sh`
   ищет `shader_recipes.bin` и в `dist/`.
+
+## По-русски
+
+- **Ткань, растения и эффекты на высоком FPS** (из форка ayozetr: `850c7869` и `a9f292a7`,
+  авторы ayozetr, ethan, nick24051998; файлы GPL-2.0-or-later, переписано на хуки): шаг ткани и
+  растений — устойчивое время (следует за кадром не более чем на 5 % за кадр и не больше 1/30 с),
+  демпфирование ткани — в секунду, как при 60 FPS, а первый шаг Verlet за кадр скорректирован по
+  времени; плащи и юбки больше не развеваются и не дёргаются от рывка кадра. Эффекты получают
+  целые шаги 1/60 с из накопителя, а не измеренное время кадра, и кадр без целого шага пропускает
+  обновление, поэтому их частицы не копятся выше 60 FPS («гул земли» у Эбриетас). Наш фикс
+  жёсткости по числу решений остаётся; правка жёсткости изгиба из форка не взята: обе уменьшают
+  ту же эффективную жёсткость ткани примерно в 30/fps раз (обратно отношению частоты кадров к
+  30 FPS), и вместе они уменьшили бы её дважды. `BB_CLOTH_TIME=0`, `BB_CLOTH_DAMPING=0` и
+  `BB_EFFECT_TIME=0` возвращают время кадра.
+- **Онлайн-событие без данных**: ветка 0 читала строку из данных события без проверки и падала в
+  Сне охотника после таймаута `ss.info` (гостевой адрес 0x1eb56b7); событие без данных теперь
+  идёт путём неизвестного события («не удалось»). Из форка ayozetr `eec77ba2`, авторы ayozetr и
+  ethan (GPL-2.0-or-later); `BB_FIX_ONLINE_EVENT=0` выключает.
 
 Co-authors for the next release commit:
 

@@ -24,6 +24,7 @@ addresses, from the PRs' authors).
 | commit 15cd9b7 (vigil-trophies) | guutol (Luís Gustavo P. Bomfim) | trophies (`runtime_trophy.c`, `trophies.jsonl`) |
 | archive bbport-vbao | redditor69 (Discord) | GT-VBAO |
 | SrShadowy/bloodborne_pc `testing` | SrShadowy, Teefpyre | play-time carry, hit collector cap, CharaId guard, light grid option, video skip, touchpad, mouse X invert, shader catalog, BBSC 0.0.2 relay and Linux fixes |
+| ayozetr/bloodborne_linux `850c7869`, `ad24c9f0`, `a9f292a7`, `eec77ba2` | ayozetr, ethan, nick24051998 | cloth and plant time, cloth damping and time-corrected Verlet, effects in whole 1/60 s steps, online event guard (bbport hooks; GPL-2.0-or-later files) |
 
 ## After 0.7 (next release)
 
@@ -74,7 +75,9 @@ client version for shadNet); they are credited too.
 
 Not merged (open on GitHub, to decide): #167 / #223 AndiMajore (old renderer), #79 Convez (Nix flake).
 Closed after 0.7: #364, #127, #138, #6, #8, #24 (done otherwise), #226 (0.51 only), #50.
-Taken after 0.7 for the next release: #156 AyrtonSanabio, #165 AndiMajore (docs/CHANGES_after_0.7.md).
+Taken after 0.7 for the next release: #156 AyrtonSanabio, #165 AndiMajore (docs/CHANGES_after_0.7.md);
+ayozetr, ethan and nick24051998 for the cloth, effects and online-event fixes of ayozetr's fork
+(ported as hooks in this tree).
 
 Fork code and ideas taken for the next release, all GPL-2.0-or-later except the noted idea
 (details and source commits in docs/CHANGES_after_0.7.md):
@@ -109,6 +112,8 @@ Co-authored-by: guitaripod <47460844+guitaripod@users.noreply.github.com>
 Co-authored-by: unTanana <22821635+unTanana@users.noreply.github.com>
 Co-authored-by: andrR89 <3686269+andrR89@users.noreply.github.com>
 Co-authored-by: ayozetr <53948812+ayozetr@users.noreply.github.com>
+Co-authored-by: ethan <ethanmurphy267@gmail.com>
+Co-authored-by: nick24051998 <177353002+nick24051998@users.noreply.github.com>
 Co-authored-by: JuanraCM <44867213+JuanraCM@users.noreply.github.com>
 Co-authored-by: SaeedShow <213490996+SaeedShow@users.noreply.github.com>
 Co-authored-by: msisovic <95937882+msisovic@users.noreply.github.com>

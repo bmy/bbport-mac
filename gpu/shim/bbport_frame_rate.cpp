@@ -66,6 +66,8 @@ struct alignas(64) Live {
     float decay08 = 0.8f;             ///< 0.8 per 30 FPS frame
     float cloth = 1.0f;               ///< cloth constraints' stiffness
     float model_turn = 0.0f;          ///< the model preview's turn per 30 FPS frame (radians per stick unit)
+    float cloth_time = Frame30;       ///< the cloth's and plants' steady step (their frame time)
+    float cloth_ratio = 1.0f;         ///< its change from the previous frame (time-corrected Verlet)
 };
 Live* live = nullptr;
 float model_turn_base = 0.0f;         ///< the game's own model_turn (its constant, read at start)
@@ -118,6 +120,12 @@ void ApplyRate() {
     }
 }
 
+/// Whether the cloth's and plants' steady time runs (the detour at the cloth update installed):
+/// their step follows the frame's at most 5 % a frame and never above 1/30 s, so a stutter is no
+/// kick to capes and dresses. Based on ayozetr/bloodborne_linux@850c7869 (scripts/cloth_time.py)
+/// by ayozetr, ethan, nick24051998 (GPL-2.0-or-later); rewritten as a hook over the port's Live.
+bool cloth_steady = false;
+
 /// The pacer at the main loop's step (rdi: it): this frame's values.
 void PS4_SYSV_ABI FrameStep(u64 pacer) {
     ApplyPendingRate(); // a limit or frame generation change from the presenter or the menu
@@ -158,6 +166,20 @@ void PS4_SYSV_ABI FrameStep(u64 pacer) {
         return env && *env ? std::strtof(env, nullptr) : -1.0f;
     }();
     live->cloth = cloth_override > 0.0f ? cloth_override : 1.0f;
+    // The cloth's and plants' steady step (ayozetr's cloth_time.py): a stutter is no kick. The
+    // frame's step is already bounded (shortest..1/30); this only softens frame-to-frame jumps and
+    // gives the cloth and the plants one time per frame.
+    static const bool steady = !bb_env_off("BB_CLOTH_TIME");
+    if (steady && cloth_steady) {
+        static float last = 0.0f;
+        const float next = last > 0.0f ? std::clamp(dt, last * 0.95f, last * 1.05f) : dt;
+        live->cloth_ratio = last > 0.0f ? std::clamp(next / last, 0.5f, 2.0f) : 1.0f;
+        live->cloth_time = std::min(next, Frame30);
+        last = live->cloth_time;
+    } else {
+        live->cloth_time = dt;
+        live->cloth_ratio = 1.0f;
+    }
 }
 
 // ---- Cloth: the constraints' stiffness factor per substep ----
@@ -196,7 +218,7 @@ float PS4_SYSV_ABI ClothStiffnessFactor(const u8* set, int mode, int iteration, 
     if (type == 5 || type == 8 || type == 10 || BbToggle::Experiment(65536)) {
         return adapts ? std::pow(float(substeps) * a * b, cloth_exponent) : 1.0f;
     }
-    const float frames = live->dt * 30.0f;
+    const float frames = live->cloth_time * 30.0f;
     const float game = adapts ? std::pow(float(substeps) * a * b, cloth_exponent) : 1.0f;
     // Experiment bit 131072: the frame rate counts as more substeps by Havok's law too.
     if (BbToggle::Experiment(131072)) {
@@ -233,12 +255,12 @@ constexpr Redirect Redirects[] = {
     {0x18bc4f7, 0x4927c4c, LIVE(dt)},  // an update by one frame (twice)
     {0x18bc50d, 0x4927c4c, LIVE(dt)},
     {0x1dbc308, 0x4928e98, LIVE(dt)},  // frames counted at one frame's time
-    {0x1f77d4a, 0x4929170, LIVE(dt)},  // an update by one frame (0 after a reset)
     {0x227784b, 0x4929b80, LIVE(dt)},  // timers advanced by one frame (0xebbda0)
     {0x2277892, 0x4929b80, LIVE(dt)},
-    {0x2313dad, 0x4929e70, LIVE(dt)},  // a simulation step: 1/60 in the game's 60 Hz mode,
-    {0x2313db7, 0x4929e74, LIVE(dt)},  // 1/30 otherwise
-    {0x2315d71, 0x4929e74, LIVE(dt)},
+    {0x2313d8d, 0x4929e70, LIVE(cloth_time)},  // plants: 1/60 a step (the 60 Hz path; 1/30
+    {0x2313dad, 0x4929e70, LIVE(cloth_time)},  // otherwise) and the step they keep, by their
+    {0x2313db7, 0x4929e74, LIVE(cloth_time)},  // steady frame's time instead of one per frame
+    {0x2315d71, 0x4929e74, LIVE(cloth_time)},
     // Body parts the physics moves (0x1515ec0, each part every frame): their timers advanced by the
     // step they are given (0x180df90 at +0xf0, 0x1811650 at +0xd0), 1/30 s; not in the patches.
     {0x1515fab, 0x4926364, LIVE(dt)},
@@ -276,6 +298,10 @@ constexpr Redirect Redirects[] = {
     {0x1db27b0, 0x4928dfc, LIVE(model_turn)},
 };
 #undef LIVE
+
+/// The effects' step the game's own 1/30 s constant fed, if the accumulator is switched off or its
+/// hook does not install: the frame's time (the port's behaviour before the accumulator).
+constexpr Redirect EffectTime = {0x1f77d4a, 0x4929170, offsetof(Live, dt)};
 
 /// [address, address + size) writable (the loader sets the image's protection after
 /// bbgpu_patch_image; hooks installed earlier, BbGuestHooks, may have set a page's already).
@@ -426,6 +452,142 @@ bool HookClothStiffness() {
     return Detour(site, code, sizeof(code), e);
 }
 
+// ---- Cloth as on the PS4 (ayozetr/bloodborne_linux@850c7869, scripts/cloth.py and cloth_time.py,
+// by ayozetr, ethan, nick24051998, GPL-2.0-or-later; rewritten as hooks over Live) ----
+/// The cloth update's frame time (0x76e384: `vmovss [rbp - 0x78], xmm0`) to the steady one, the
+/// game's time scale kept: `xmm0 * cloth_time / dt`.
+float PS4_SYSV_ABI ClothTimeScale() {
+    if (!live || !(live->dt > 0.0f)) {
+        return 1.0f;
+    }
+    return live->cloth_time / live->dt;
+}
+
+/// The Verlet step's damping D (0x773e77: `vbroadcastss xmm0, [r13 + 0x10c]`) as at 60 FPS's
+/// damping per second above 60 FPS: D^(60 x the cloth's time). And time-corrected Verlet: on a
+/// frame's first step (the callers' step number 0) the motion of the previous step is scaled by
+/// the frame time's change (0.5..2), so uneven frames do not make the cloth's speed jump.
+/// `frame` is the Verlet function's rbp: [rbp + 8] the return address, its step number at
+/// [rbp - 0x18] (0x76ec70) or [rbp - 0x20] (0x76ee10), as the fork's patch reads them.
+float PS4_SYSV_ABI ClothDamping(float d, u64 frame) {
+    if (d > 0.0f && d < 1.0f) {
+        const float k = std::clamp((live ? live->cloth_time : Frame30) * 60.0f, 0.0f, 1.0f);
+        if (k < 1.0f) {
+            d = std::pow(d, k);
+        }
+    }
+    if (!live || !(live->cloth_ratio > 0.0f)) {
+        return d;
+    }
+    const u64 ret = *reinterpret_cast<const u64*>(frame + 8);
+    std::ptrdiff_t slot;
+    if (ret == image_base + 0x76ec70) {
+        slot = -0x18;
+    } else if (ret == image_base + 0x76ee10) {
+        slot = -0x20;
+    } else {
+        return d;
+    }
+    std::int32_t step = 1;
+    std::memcpy(&step, reinterpret_cast<const void*>(frame + slot), sizeof(step));
+    return step == 0 ? d * live->cloth_ratio : d;
+}
+
+/// The effects' step (0x1f77d4a: the frame's time constant) in whole 1/60 s steps: an accumulator
+/// keeps the rest for the next frame. Below 1/60 s a step the effects' particles stop expiring and
+/// pile up (ayozetr/bloodborne_linux@a9f292a7, scripts/effect_time.py, by ayozetr, nick24051998,
+/// GPL-2.0-or-later; rewritten as a hook). BB_EFFECT_TIME=0: the frame's time, as before.
+float PS4_SYSV_ABI EffectStep() {
+    const float dt = live ? live->dt : Frame30;
+    if (!std::isfinite(dt) || dt <= 0.0f) {
+        return 0.0f;
+    }
+    static float rest = 0.0f;
+    constexpr float Step = 1.0f / 60.0f;
+    rest += dt;
+    const float whole = std::floor(rest / Step) * Step;
+    rest -= whole;
+    return whole;
+}
+
+/// 0x76e384: the cloth update's time store, through ClothTimeScale.
+bool HookClothTime() {
+    constexpr u64 site = 0x76e384;
+    constexpr u8 code[] = {0xc5, 0xfa, 0x11, 0x45, 0x88}; // vmovss [rbp - 0x78], xmm0
+    Emitter e;
+    e.Bytes({0x9c}); // pushfq
+    e.SaveVolatile();
+    e.SaveXmm();
+    e.CallAbs(reinterpret_cast<const void*>(&ClothTimeScale));
+    e.Bytes({0xc5, 0xfa, 0x59, 0x04, 0x24}); // vmulss xmm0, xmm0, [rsp]
+    e.Bytes({0xc5, 0xfa, 0x11, 0x04, 0x24}); // vmovss [rsp], xmm0
+    e.RestoreXmm();
+    e.RestoreVolatile();
+    e.Bytes({0x9d}); // popfq
+    for (const u8 b : code) e.Bytes({b});
+    e.JmpAbs(image_base + site + sizeof(code));
+    return Detour(site, code, sizeof(code), e);
+}
+
+/// 0x773e77: the Verlet damping broadcast, through ClothDamping.
+bool HookClothDamping() {
+    constexpr u64 site = 0x773e77;
+    constexpr u8 code[] = {0xc4, 0xc2, 0x79, 0x18, 0x85, 0x0c, 0x01, 0x00, 0x00};
+    Emitter e;
+    e.Bytes({0x9c}); // pushfq
+    e.SaveVolatile();
+    e.SaveXmm();
+    e.Bytes({0xc4, 0xc1, 0x7a, 0x10, 0x85, 0x0c, 0x01, 0x00, 0x00}); // vmovss xmm0, [r13 + 0x10c]
+    e.Bytes({0x48, 0x89, 0xef});                                     // mov rdi, rbp
+    e.CallAbs(reinterpret_cast<const void*>(&ClothDamping));
+    e.Bytes({0xc5, 0xfa, 0x11, 0x04, 0x24}); // vmovss [rsp], xmm0
+    e.RestoreXmm();
+    e.Bytes({0xc5, 0xf8, 0xc6, 0xc0, 0x00}); // vshufps xmm0, xmm0, xmm0, 0
+    e.RestoreVolatile();
+    e.Bytes({0x9d}); // popfq
+    e.JmpAbs(image_base + site + sizeof(code));
+    return Detour(site, code, sizeof(code), e);
+}
+
+/// 0x1f77d4a: the effects' step (vmovss xmm0, [the game's 1/30 s]) through EffectStep. No whole
+/// step this frame: the update is not called (as the fork's effect_time.py), rather than called
+/// with 0; the game's own frame without a step (0x1f77d48's flag) keeps its call with 0.
+bool HookEffectStep() {
+    constexpr u64 site = 0x1f77d4a;
+    constexpr u64 call = 0x1f77d52;
+    constexpr u64 after = 0x1f77d54;
+    u8 code[8];
+    std::memcpy(code, reinterpret_cast<const void*>(image_base + site), sizeof(code));
+    std::int32_t disp = 0;
+    std::memcpy(&disp, code + 4, sizeof(disp));
+    if (code[0] != 0xc5 || code[1] != 0xfa || code[2] != 0x10 || code[3] != 0x05 ||
+        image_base + site + sizeof(code) + std::int64_t(disp) != image_base + 0x4929170) {
+        return false;
+    }
+    Emitter e;
+    e.Bytes({0x9c});       // pushfq
+    e.Bytes({0x41, 0x57}); // push r15 (our flag; the guest's is restored below)
+    e.SaveVolatile();
+    e.SaveXmm();
+    e.CallAbs(reinterpret_cast<const void*>(&EffectStep));
+    // r15b = whether the step is whole; the guest's r15 waits on the stack.
+    e.Bytes({0xc5, 0xf0, 0x57, 0xc9});       // vxorps xmm1, xmm1, xmm1
+    e.Bytes({0xc5, 0xf8, 0x2e, 0xc1});       // vucomiss xmm0, xmm1
+    e.Bytes({0x41, 0x0f, 0x95, 0xc7});       // setne r15b
+    e.Bytes({0xc5, 0xfa, 0x11, 0x04, 0x24}); // vmovss [rsp], xmm0 (RestoreXmm keeps it)
+    e.RestoreXmm();
+    e.RestoreVolatile();
+    e.Bytes({0x45, 0x84, 0xff});             // test r15b, r15b
+    e.Bytes({0x74, 0x11});                   // jz the frame without a whole step (past 17 bytes)
+    e.Bytes({0x41, 0x5f});                   // pop r15
+    e.Bytes({0x9d});                         // popfq
+    e.JmpAbs(image_base + call);
+    e.Bytes({0x41, 0x5f});                   // pop r15
+    e.Bytes({0x9d});                         // popfq
+    e.JmpAbs(image_base + after);
+    return Detour(site, code, sizeof(code), e);
+}
+
 /// A mapping within +-2 GiB of the image (below it), for rel32 jumps and RIP-relative operands.
 u8* MapNear(int prot) {
     // The game's code and data: its first 96 MiB (bbport_map_near.h).
@@ -475,6 +637,9 @@ void PatchImage(unsigned char* image, std::uint64_t) {
     int steps = HookFixedStep(0x17f9b71, -0x48) + HookFixedStep(0x1572a7d, -0x30);
     const int run = HookRunSpeed();
     const bool cloth = HookClothStiffness();
+    cloth_steady = !bb_env_off("BB_CLOTH_TIME") && HookClothTime();
+    const bool cloth_damping = !bb_env_off("BB_CLOTH_DAMPING") && HookClothDamping();
+    const bool effect_time = !bb_env_off("BB_EFFECT_TIME") && HookEffectStep();
     int redirected = 0;
     for (const Redirect& r : Redirects) {
         if (RedirectOperand(r)) {
@@ -483,16 +648,29 @@ void PatchImage(unsigned char* image, std::uint64_t) {
             std::printf("Frame rate: %#llx is not the expected code, left as it is\n", (unsigned long long)r.site);
         }
     }
+    if (!effect_time) {
+        // BB_EFFECT_TIME=0, or the hook did not install: the frame's time there, as before.
+        if (RedirectOperand(EffectTime)) {
+            ++redirected;
+        } else {
+            std::printf("Frame rate: %#llx is not the expected code, left as it is\n",
+                        (unsigned long long)EffectTime.site);
+        }
+    }
+    const std::size_t per_frame = std::size(Redirects) + (effect_time ? 0 : 1);
     mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
     std::printf("Frame rate: the model preview turns %.5f rad per stick unit per 30 FPS frame\n",
                 model_turn_base);
     std::printf("Frame rate: free (hooks, no patches): the game steps by each frame's time "
                 "(1/%.0f..1/30 s); %d fixed steps, %d of %zu per-frame values follow the frame's "
-                "time, the run's wall check %s, the cloth's stiffness %s\n",
-                1.0f / live->shortest, steps, redirected, std::size(Redirects),
+                "time; the run's wall check %s, the cloth's stiffness %s; the cloth's and plants' "
+                "steady time %s, its damping as at 60 FPS %s, the effects in 1/60 s steps %s\n",
+                1.0f / live->shortest, steps, redirected, per_frame,
                 run == 1 ? "by speed" : run == 2 ? "by speed (a Sprint Fix patch did it already)"
                                                  : "unchanged (not found)",
-                cloth ? "by solves per second" : "per frame (not found)");
+                cloth ? "by solves per second" : "per frame (not found)",
+                cloth_steady ? "on" : "off", cloth_damping ? "on" : "off",
+                effect_time ? "on" : "off");
 }
 
 bool Unlocked() {

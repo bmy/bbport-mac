@@ -15,8 +15,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/mman.h>
+#include <unistd.h>
 
+#include "bbport_guest_code.h"
 #include "bbport_guest_code_hooks.h"
+#include "bbport_map_near.h"
 #include "bbport_settings.h"
 
 namespace BbEngineFixes {
@@ -166,6 +170,71 @@ void __attribute__((sysv_abi)) RenderViewHook(std::uint64_t, const Core::GuestRe
     applied = want;
 }
 
+// The online event's case 0 (0x1eb3de8: `sub r12, -0x80; lea rdi, [rbp - 0xa0]`) copies a string
+// from r12 + 0x80 without checking r12: a player on The Hunter's Dream crashed at 0x1eb56b7 (read
+// at 0xa0) right after the server's ss.info request timed out. An event with no data now goes the
+// way of an unknown event (0x1eb3dd0: r12 = 0, "could not"). Based on ayozetr/bloodborne_linux@
+// eec77ba2 (scripts/crash_guards.py) by ayozetr, ethan (GPL-2.0-or-later); rewritten as a detour.
+constexpr std::uint64_t OnlineEventCase = 0x1eb3de8;
+constexpr std::array<std::uint8_t, 11> OnlineEventCaseCode = {0x49, 0x83, 0xec, 0x80, 0x48,
+                                                              0x8d, 0xbd, 0x60, 0xff, 0xff, 0xff};
+constexpr std::uint64_t OnlineEventUnknown = 0x1eb3dd0;
+constexpr std::uint64_t OnlineEventCaseEnd = OnlineEventCase + OnlineEventCaseCode.size();
+
+/// Writes `bytes` over the game's code (read and execute here) under a short write permission.
+void WriteCode(std::uint8_t* code, const std::uint8_t* bytes, std::size_t size) {
+    const long page = sysconf(_SC_PAGESIZE);
+    auto* first = reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(code) &
+                                                  ~std::uintptr_t(page - 1));
+    const std::size_t span = (code + size) - first;
+    mprotect(first, span, PROT_READ | PROT_WRITE | PROT_EXEC);
+    std::memcpy(code, bytes, size);
+    mprotect(first, span, Core::GuestCodeProtection());
+}
+
+/// The jump at the event's case to a stub that tests r12 and goes to the unknown-event path when it
+/// is 0, else runs the case's own instructions.
+bool GuardOnlineEvent() {
+    auto* code = reinterpret_cast<std::uint8_t*>(ImageBase + OnlineEventCase);
+    if (std::memcmp(code, OnlineEventCaseCode.data(), OnlineEventCaseCode.size()) != 0) {
+        return false;
+    }
+    auto* stub = static_cast<std::uint8_t*>(BbMapNear::Map(
+        ImageBase, ImageBase + (96ull << 20), 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+        8ull << 20, "Engine fixes"));
+    if (!stub) {
+        return false;
+    }
+    BbGuestCode::Emitter e;
+    e.Bytes({0x4d, 0x85, 0xe4}); // test r12, r12
+    e.Bytes({0x0f, 0x84});       // jz the unknown-event path
+    const std::int64_t rel = std::int64_t(ImageBase + OnlineEventUnknown) -
+                             std::int64_t(reinterpret_cast<std::uintptr_t>(stub) + e.size + 4);
+    if (rel != std::int32_t(rel)) {
+        return false;
+    }
+    e.U32(std::uint32_t(std::int32_t(rel)));
+    for (const std::uint8_t b : OnlineEventCaseCode) e.Bytes({b});
+    e.JmpAbs(ImageBase + OnlineEventCaseEnd);
+    if (e.overflow) {
+        return false;
+    }
+    std::memcpy(stub, e.code.data(), e.size);
+    mprotect(stub, 4096, PROT_READ | PROT_EXEC);
+    std::array<std::uint8_t, OnlineEventCaseCode.size()> patch{};
+    patch.fill(0x90);
+    const std::int64_t to = std::int64_t(reinterpret_cast<std::uintptr_t>(stub)) -
+                            std::int64_t(ImageBase + OnlineEventCase + 5);
+    if (to != std::int32_t(to)) {
+        return false;
+    }
+    patch[0] = 0xe9;
+    const std::int32_t to32 = std::int32_t(to);
+    std::memcpy(patch.data() + 1, &to32, sizeof(to32));
+    WriteCode(code, patch.data(), patch.size());
+    return true;
+}
+
 } // namespace
 
 void Install() {
@@ -184,9 +253,13 @@ void Install() {
                                      HitPushBackHook);
     const std::string chara = install("BB_FIX_CHARA_ID", CharaStep, CharaStepEntry, CharaStepHook);
     const std::string grid = install("BB_LIGHT_GRID_HOOK", RenderView, RenderViewEntry, RenderViewHook);
+    const std::string online =
+        !Enabled("BB_FIX_ONLINE_EVENT") ? "off (BB_FIX_ONLINE_EVENT=0)"
+        : GuardOnlineEvent()            ? "on"
+                                        : "not installed (other code there)";
     std::printf("Engine fixes: high frame rate play time %s, hit collector cap %s, save character "
-                "id guard %s, light grid control %s\n",
-                play.c_str(), hits.c_str(), chara.c_str(), grid.c_str());
+                "id guard %s, light grid control %s, online event guard %s\n",
+                play.c_str(), hits.c_str(), chara.c_str(), grid.c_str(), online.c_str());
 }
 
 } // namespace BbEngineFixes

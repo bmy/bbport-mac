@@ -483,7 +483,7 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_HLE_STATS` | set: how often the compute shader substitutions fire |
 | `BB_HOST_ONLY` | =phys,... (experiment): those direct allocations in host memory only |
 | `BB_HUD_DX` | =f: another HUD shift |
-| `BB_IMAGE_CLEAR_LOG` | =1: why an image clear went to the real shader, once per reason |
+| `BB_IMAGE_CLEAR_LOG` | =1: why an image clear went to the real shader, once per reason; names a target with no cached image |
 | `BB_IMAGE_COPY_LOG` | set: also why a large copy shader was not substituted |
 | `BB_IMAGE_SYNC_LOG` | set: images refreshed most per 5 s, with their flags |
 | `BB_IMAGE_WATCH` | =address: what happens to the image at that address |

@@ -256,6 +256,22 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
         one_layer = bool(image_id);
     }
     if (!image_id) {
+        // No image: the clear shader has nothing to replace and writes the game's memory in
+        // place (BB_DISPATCH_LOG's "NO-IMAGE"; #426's 15 MB clear). The format guard below cannot
+        // fire here, and an image is not made from a buffer alone: an image's extent and tiling
+        // are the game's, while IsComputeImageCopy can take the shape from its source image.
+        static const bool no_image_log = bb_env_on("BB_IMAGE_CLEAR_LOG");
+        if (no_image_log) {
+            static std::mutex mutex;
+            static std::set<std::pair<VAddr, u64>> told;
+            std::scoped_lock lock{mutex};
+            if (told.emplace(target.base_address, u64(target.GetSize())).second) {
+                std::printf("Image clear HLE: no image at %#llx+%llu (the shader writes the "
+                            "game's memory in place)\n",
+                            (unsigned long long)target.base_address,
+                            (unsigned long long)target.GetSize());
+            }
+        }
         return RejectClear(++reason, cs.dim_x);
     }
     auto& image = texture_cache.GetImage(image_id);

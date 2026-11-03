@@ -29,6 +29,12 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
   in another format (the SSR mask after a load: R8G8B8A8Unorm written as R32Sfloat bits smeared
   the world). Unmapped formats run the shader too; experiment bit 262144 restores the old path
   (bit 512 is ShadowGpuWrites in the same number).
+- **Clear shader whose target has no cached image** (#426): the format guard above only decides
+  when the texture cache holds an image at the clear's target. A target it does not hold
+  (`BB_DISPATCH_LOG`'s `NO-IMAGE`, the 15 MB clear after character creation on Windows/NVIDIA)
+  has nothing to replace, and the game's clear shader still writes that memory in place: an
+  explicit limitation, not a fix for the dispatch cost. `BB_IMAGE_CLEAR_LOG=1` now names such a
+  target; the format guard keeps its check 7.
 - **Two-page guest arena at start** (from GoncaloLobo0/bloodborne_pc_win `568c68b8` by
   Lobastico000): the 8 GiB arena over the guest base's first two 4 GiB pages is made in the
   constructor (arena memory model), so the common first straddling binding does not migrate
@@ -81,6 +87,11 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
   system memory instead of stopping with "no exportable cached system memory" (exit 23). The
   DMA-buf probe and the CPU-speed check take the same choice; `BB_GUEST_TYPE_DEVICE_LOCAL=1`
   forces it (#406).
+- **Host-memory import on integrated GPUs** (#406, the two-pass fallback from Wooloomooloo2's
+  comment): the host-pointer import takes the types that worked before first (host-visible, not
+  DEVICE_LOCAL), and only when none is allowed does it take an integrated GPU's DEVICE_LOCAL
+  host-visible type (ANV on Iris Xe and Arc makes every type DEVICE_LOCAL). Discrete GPUs keep the
+  old choice; the fallback type is logged once.
 - **Out of VRAM does not stop the game**: a refused device-local allocation is retried in system
   memory (slower); the texture collector evicts sooner for 30 s, copies to VRAM pause for a few
   seconds, and retired mirrors are freed on the recording thread. Only a second refusal, or a
@@ -248,6 +259,17 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
   сделано в другом формате (маска SSR после загрузки: R8G8B8A8Unorm, записанный как биты
   R32Sfloat, размазывал мир). Нераспознанные форматы тоже идут через шейдер; бит эксперимента
   262144 возвращает старый путь (бит 512 — ShadowGpuWrites в том же числе).
+- **Clear-шейдер без кэшированного изображения** (#426): проверка формата выше решает только
+  тогда, когда в кэше текстур есть изображение по адресу цели. Если его нет (`NO-IMAGE` в
+  `BB_DISPATCH_LOG`, очистка 15 МБ после создания персонажа на Windows/NVIDIA), подменять нечего,
+  и clear-шейдер игры по-прежнему пишет эту память на месте: это явное ограничение, а не
+  исправление стоимости dispatch. `BB_IMAGE_CLEAR_LOG=1` теперь называет такую цель; отказ по
+  формату по-прежнему имеет номер 7.
+- **Импорт памяти хоста на интегрированных GPU** (#406, двухпроходный fallback из комментария
+  Wooloomooloo2): импорт указателя хоста сначала берёт типы, работавшие раньше (HOST_VISIBLE без
+  DEVICE_LOCAL), и только если ни один не разрешён — DEVICE_LOCAL|HOST_VISIBLE интегрированного
+  GPU (ANV на Iris Xe и Arc делает DEVICE_LOCAL все типы). На дискретных GPU выбор прежний;
+  выбранный запасной тип пишется в лог один раз.
 - **Две страницы гостевой арены при старте** (из `GoncaloLobo0/bloodborne_pc_win@568c68b8`,
   Lobastico000): 8 ГиБ арены над первыми двумя страницами по 4 ГиБ гостевой базы создаются в
   конструкторе (модель памяти арены), поэтому обычная первая привязка через границу не

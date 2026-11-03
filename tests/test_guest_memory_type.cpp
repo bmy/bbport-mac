@@ -34,6 +34,11 @@ VkPhysicalDeviceMemoryProperties Props(std::initializer_list<VkMemoryPropertyFla
     return props;
 }
 
+std::uint32_t HostType(const VkPhysicalDeviceMemoryProperties& props, std::uint32_t bits,
+                       bool relaxed, bool uncached) {
+    return BbGuestMemory::detail::PickHostImportType(props, bits, relaxed, uncached);
+}
+
 } // namespace
 
 int main() {
@@ -103,6 +108,40 @@ int main() {
                                   Local | Visible | Cached | Coherent});
         const GuestType t = PickGuestMemoryType(props, 0x3, false, false, false, true);
         Check(t.index == 0, "prefer with relaxed=false: the system type");
+    }
+
+    // Host-pointer imports (#406): the old choice first (host-visible, not DEVICE_LOCAL); an
+    // integrated GPU's only DEVICE_LOCAL host-visible type is the fallback, and only when relaxed.
+    {
+        const auto props = Props({Local, Visible | Cached | Coherent});
+        Check(HostType(props, 0x3, false, false) == 1, "host import: the system type");
+        Check(HostType(props, 0x3, true, false) == 1, "host import: the system type first");
+    }
+    {
+        const auto props = Props({Local, Local | Visible | Coherent | Cached});
+        Check(HostType(props, 0x3, false, false) == ~0u,
+              "host import: device-local refused unless relaxed");
+        Check(HostType(props, 0x3, true, false) == 1,
+              "host import: the integrated GPU's device-local type");
+    }
+    {
+        const auto props = Props({Visible | Coherent, Visible | Cached | Coherent,
+                                  Local | Visible | Cached | Coherent});
+        Check(HostType(props, 0x7, true, false) == 1,
+              "host import: a non-device-local cached type first");
+        Check(HostType(props, 0x5, true, false) == 0,
+              "host import: a non-cached system type before device-local");
+        Check(HostType(props, 0x4, false, false) == ~0u,
+              "host import: only a device-local type, not relaxed");
+        Check(HostType(props, 0x4, true, false) == 2,
+              "host import: only a device-local type, relaxed");
+    }
+    {
+        // BB_GUEST_UNCACHED: only AMD's device-uncached type, as for the chunk type.
+        const auto props = Props({Visible | Cached | Coherent,
+                                  Visible | Coherent | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD});
+        Check(HostType(props, 0x3, false, true) == 1, "host import: only the uncached type");
+        Check(HostType(props, 0x3, false, false) == 0, "host import: cached when not uncached");
     }
 
     // Mirror budget: no percentage cap by default on any card; BB_MIRROR_ALLOC_PERCENT opts in.

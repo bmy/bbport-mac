@@ -102,4 +102,42 @@ inline GuestType PickGuestMemoryType(const VkPhysicalDeviceMemoryProperties& pro
     return {};
 }
 
+/// The type for an import of host memory (a guest chunk through VK_EXT_external_memory_host): the
+/// types that worked before first (host-visible, not DEVICE_LOCAL, cached ones first), then, when
+/// `relaxed`, an integrated GPU's DEVICE_LOCAL host-visible type. ANV (Intel Iris Xe, Arc) has no
+/// other host memory, and the import failed with "no host-visible type" there (#406). The second
+/// pass is Wooloomooloo2's two-pass fallback: a discrete GPU's choice does not change.
+inline std::uint32_t PickHostImportType(const VkPhysicalDeviceMemoryProperties& properties,
+                                        std::uint32_t bits, bool relaxed, bool uncached) {
+    constexpr VkMemoryPropertyFlags HostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    constexpr VkMemoryPropertyFlags HostCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    constexpr VkMemoryPropertyFlags DeviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const auto find = [&](bool cached, bool device_local) {
+        for (std::uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+            const auto flags = impl::Flags(properties, i);
+            if (!(bits & (1u << i)) || (flags & HostVisible) == 0 ||
+                ((flags & DeviceLocal) != 0) != device_local ||
+                (cached && (flags & HostCached) == 0) || !impl::Allowed(flags, uncached)) {
+                continue;
+            }
+            return i;
+        }
+        return ~0u;
+    };
+    for (const bool cached : {true, false}) {
+        if (const auto i = find(cached, false); i != ~0u) {
+            return i;
+        }
+    }
+    if (!relaxed) {
+        return ~0u;
+    }
+    for (const bool cached : {true, false}) {
+        if (const auto i = find(cached, true); i != ~0u) {
+            return i;
+        }
+    }
+    return ~0u;
+}
+
 } // namespace BbGuestMemory::detail

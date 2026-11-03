@@ -1059,7 +1059,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
-    const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count};
+    const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count,
+                                   params};
     if (pipelined) {
         PostDraw(pipeline, nullptr, is_indexed, 0, nullptr, &indirect);
         return;
@@ -1129,7 +1130,19 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
 
     ScaleToTarget(pipeline);
-    BeginDraw(pipeline, state, is_indexed, true);
+    VerifyDraw verify{};
+    const bool verify_draw = ShaderV2::Verify() && pipeline->V2Stages() != 0;
+    if (verify_draw) {
+        verify.indirect = true;
+        verify.args = checked_args;
+        verify.args_offset = checked_offset;
+        verify.stride = stride;
+        verify.max_count = max_count;
+        verify.counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
+        verify.counts_offset = count_address != 0 ? count_offset : 0;
+        verify.params = indirect.params;
+    }
+    BeginDraw(pipeline, state, is_indexed, true, verify_draw ? &verify : nullptr);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));

@@ -352,7 +352,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (299)
+## Diagnostics (300)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -603,8 +603,9 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SEQUENCE_DUMP_COUNT` | =N (default 16): images per BB_SEQUENCE_DUMP_TRIGGER |
 | `BB_SEQUENCE_DUMP_TRIGGER` | =file: creating it saves the next images shown (frame generation checks) |
 | `BB_SHADER_CAPTURE` | =dir: shader inputs captured there |
-| `BB_SHADER_V2` | =shadow: every compiled program is also translated by the v2 translator and validated (the module is not used; off by default, wave64 only). The shader recipe import translates most programs in a worker process, so set `BB_PIPELINE_CACHE=0` to shadow everything the game compiles itself |
+| `BB_SHADER_V2` | =shadow: every compiled program is also translated by the v2 translator and validated (the module is not used; off by default, wave64 only). =on: accepted vs/fs pairs draw through the v2 modules. =verify: as on, and every v2 draw is also drawn by the old pipeline into a scratch target and compared on the host (use `BB_UPSCALER=none`). The shader recipe import translates most programs in a worker process, so set `BB_PIPELINE_CACHE=0` to shadow everything the game compiles itself |
 | `BB_SHADER_V2_ALLOW` | =all or a comma-separated list of program hashes: with `BB_SHADER_V2=on`, only those programs' stages may use the v2 modules (unset: every v2 program the gate accepts) |
+| `BB_SHADER_V2_VERIFY_CONTROL` | =1 (with `BB_SHADER_V2=verify`): both scratch passes use the old pipeline (a harness control: the comparison must report zero differences) |
 | `BB_SHADER_V2_VERIFY_DUMP` | =1 (with `BB_SHADER_V2=verify`): print the first differing texels of a compared draw |
 | `BB_SHADER_V2_VERIFY_FRAMES` | =N (default 1, with `BB_SHADER_V2=verify`): print the per-program comparison summary every N frames |
 | `BB_SKIP_PS` | =hash,...: draws with these pixel shaders left out |

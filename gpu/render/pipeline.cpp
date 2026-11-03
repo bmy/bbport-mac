@@ -72,6 +72,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                              const std::string& debug_name) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
+    u32 descriptors{};
     for (const Shader::Info* stage : stages) {
         if (!stage) {
             continue;
@@ -86,6 +87,8 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 .descriptorCount = 1,
                 .stageFlags = SwStageBits[u32(stage->sw_stage)],
             });
+            ++descriptors;
+            // The module's own resources: binding = Plan slot, the type the generator picked.
             for (const auto& descriptor : v2_descriptors[u32(stage->sw_stage)]) {
                 bindings.push_back({
                     .binding = descriptor.binding,
@@ -100,8 +103,15 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                     .descriptorCount = 1,
                     .stageFlags = SwStageBits[u32(stage->sw_stage)],
                 });
+                ++descriptors;
             }
             continue;
+        }
+        // The vertex stage's descriptors at their fixed base (Shader::Backend::VertexStart).
+        const bool vertex = stage->sw_stage == Shader::SwStage::Vertex && !is_compute;
+        const u32 before = binding;
+        if (vertex) {
+            binding = Shader::Backend::VertexUnifiedBase;
         }
         const auto stage_bit = SwStageBits[u32(stage->sw_stage)];
         const auto add = [&](vk::DescriptorType type, u32 count) {
@@ -112,6 +122,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 .stageFlags = stage_bit,
             });
             binding += count;
+            descriptors += count;
         };
         for (size_t i = 0; i < stage->buffers.size(); ++i) {
             add(vk::DescriptorType::eStorageBuffer, 1);
@@ -124,8 +135,11 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         for (size_t i = 0; i < stage->samplers.size(); ++i) {
             add(vk::DescriptorType::eSampler, 1);
         }
+        if (vertex) {
+            binding = before;
+        }
     }
-    uses_push_descriptors = binding < instance.MaxPushDescriptors();
+    uses_push_descriptors = descriptors < instance.MaxPushDescriptors();
     const auto device = instance.GetDevice();
     auto [set_result, set_layout] = device.createDescriptorSetLayoutUnique({
         .flags = uses_push_descriptors ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR

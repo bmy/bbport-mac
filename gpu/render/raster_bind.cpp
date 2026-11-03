@@ -382,8 +382,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                 // BB_SHADER_V2: the stage reads its flattened user data (SGPRs and what the SRT
                 // walker copied for them) from a storage buffer at its own binding. Copied per
                 // draw into the stream buffer, like the old backend's Flatbuf resource.
-                const auto v2_resources = pipeline->V2Descriptors(stage_index);
-                set_writes.resize(set_writes.size() + 1 + v2_resources.size());
+                set_writes.resize(set_writes.size() + 1);
                 const auto flat = stage->FlatUserData();
                 // At least the SGPR word the module may index, zero-filled: a descriptor range
                 // of zero bytes is not a valid storage buffer.
@@ -410,7 +409,13 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                 // The module's own sampled images and samplers: rebuild each sharp from the
                 // stage's flattened user data (the same record the SSBO carries) and bind it at
                 // its Plan slot.
-                for (const auto& resource : v2_resources) {
+                const auto v2_resources = pipeline->V2Descriptors(stage_index);
+                if (!v2_resources.empty()) {
+                    // image_infos/buffer_infos are static_vectors: their storage does not move,
+                    // so a write's pointer stays valid as later resources are appended (a
+                    // reserve above the fixed capacity would throw instead).
+                    set_writes.resize(set_writes.size() + v2_resources.size());
+                    for (const auto& resource : v2_resources) {
                     if (resource.kind == ShaderV2::DescriptorKind::Constants) {
                         // S_LOAD through a constant table: the pointer is the user-data SGPR
                         // pair at `source[0]`, the module reads at the SMRD offsets from it.
@@ -542,16 +547,23 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                         .descriptorType = vk::DescriptorType::eSampledImage,
                         .pImageInfo = &image_infos.back(),
                     };
+                    }
                 }
                 continue;
             }
             set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                               stage->samplers.size());
+            const bool vertex = stage->sw_stage == Shader::SwStage::Vertex;
+            const auto before = binding;
+            binding = Shader::Backend::StageStart(vertex, binding);
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             BindBuffers(*stage, prepared, binding, push_data, set_write_index);
             BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
             uses_dma |= stage->uses_dma;
+            if (vertex) {
+                binding = before;
+            }
         }
     } else {
         // bbport: textures on the helper, buffers here. Without mip arrays every stage's
@@ -576,17 +588,23 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             const u32 num_descriptors =
                 num_buffers + static_cast<u32>(stage->images.size() + stage->samplers.size());
             set_writes.resize(set_writes.size() + num_descriptors);
+            const bool vertex = stage->sw_stage == Shader::SwStage::Vertex;
+            const auto before = binding;
+            binding = Shader::Backend::StageStart(vertex, binding);
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             buffer_stages[task.count] = {stage, prepared, binding, set_write_index};
             auto texture_binding = binding;
-            texture_binding.buffer += num_buffers;
+            Shader::Backend::SkipSlots(texture_binding.buffer, num_buffers);
             texture_binding.unified += num_buffers;
             task.stages[task.count] = {stage, prepared, texture_binding,
                                        set_write_index + num_buffers};
             ++task.count;
-            binding.buffer += num_buffers;
+            Shader::Backend::SkipSlots(binding.buffer, num_buffers);
             binding.unified += num_descriptors;
+            if (vertex) {
+                binding = before;
+            }
             set_write_index += num_descriptors;
             uses_dma |= stage->uses_dma;
         }
@@ -1256,9 +1274,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     const u64 alignment = instance.StorageMinAlignment();
     for (u32 index = 0; index < stage.buffers.size(); ++index) {
         const auto& desc = stage.buffers[index];
+        const u32 slot = Shader::Backend::TakeSlot(binding.buffer); // its push data offset
         if (index == 0 && copy_control.buffer && stage.sw_stage == Shader::SwStage::Compute) {
             // The copy shader's control list without the copies that change nothing.
-            push_data.AddOffset(binding.buffer, 0);
+            push_data.AddOffset(slot, 0);
             buffer_infos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
                                       copy_control.size);
         } else if (const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, index) : nullptr) {
@@ -1268,14 +1287,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     memory->IsValidGpuMapping(ring->address, 0)) {
                     camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
                 }
-                push_data.AddOffset(binding.buffer, 0);
+                push_data.AddOffset(slot, 0);
             }
             buffer_infos.emplace_back(RingHandle(ring->ring), ring->offset, ring->size);
         } else if (desc.IsSpecial()) {
-            BindSpecialBuffer(desc, stage, binding.buffer, alignment);
+            BindSpecialBuffer(desc, stage, slot, alignment);
         } else {
             const auto vsharp = prepared ? prepared->buffer_sharps[index] : desc.GetSharp(stage);
-            BindGuestBuffer(desc, vsharp, stage, binding.buffer, push_data, alignment);
+            BindGuestBuffer(desc, vsharp, stage, slot, push_data, alignment);
         }
         set_writes[write_index++] = vk::WriteDescriptorSet{
             .dstBinding = binding.unified++,
@@ -1284,7 +1303,6 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             .descriptorType = vk::DescriptorType::eStorageBuffer,
             .pBufferInfo = &buffer_infos.back(),
         };
-        ++binding.buffer;
     }
 }
 

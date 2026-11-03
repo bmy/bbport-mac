@@ -848,7 +848,7 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
         Name(id, "ssbo_shmem");
         break;
     default:
-        Name(id, fmt::format("ssbo_{}", binding.buffer));
+        Name(id, fmt::format("ssbo_{}", SlotAt(binding.buffer, 0)));
         break;
     }
     interfaces.push_back(id);
@@ -871,7 +871,7 @@ void EmitContext::DefineBuffers() {
         }
 
         // One view per element type the shader uses.
-        auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
+        auto& spv_buffer = buffers.emplace_back(TakeSlot(binding.buffer), desc.buffer_type);
         // BB_LAYER_MEMORY: the descriptor holds the page table record (read as U32).
         spv_buffer.paged = desc.buffer_type == BufferType::Guest &&
                            IsPagedBuffer(profile.paged_buffers, buf_sharp, desc.is_formatted,

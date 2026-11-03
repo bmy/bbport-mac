@@ -124,7 +124,9 @@ std::optional<Translated> Translate(BbShaderCapture::Input& in, const Shader::Pr
                                            in.pgm_hash}};
     Shader::flat_buf_replay = &in.flat;
     static Shader::Pools pools;
-    auto bindings = in.bindings;
+    // Recorded before the vertex stage had a fixed start: translated at it (the start the game's
+    // draws look up now).
+    auto bindings = Shader::Backend::StageStart(in.sw_stage == Shader::SwStage::Vertex, in.bindings);
     const auto program = Shader::TranslateProgram(guest_code, pools, info, runtime_info, profile);
     Translated out;
     out.spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
@@ -160,6 +162,8 @@ std::vector<u8> RewriteMeta(std::vector<u8>&& meta, const std::vector<u8>& info,
     Shader::StageSpecialization spec{};
     spec.info = &old_info;
     spec.Deserialize(ar);
+    spec.start = Shader::Backend::StageStart(spec.runtime_info.sw_stage == Shader::SwStage::Vertex,
+                                             spec.start);
     Serialization::Archive out;
     Serialization::Writer writer{out};
     writer.Write(Vulkan::PipelineStore::ShaderMetaVersion);

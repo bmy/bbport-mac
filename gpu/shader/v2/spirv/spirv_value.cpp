@@ -364,6 +364,19 @@ void Builder::MaterializeEntry(u32 id) {
             SetValue(id, Undef(type), type);
             return;
         }
+        if (stage_ == Stage::Vertex && vertex_ != nullptr) {
+            // The old prologue overwrites the base vertex/instance user-data registers with the
+            // Vulkan draw parameters before the program runs (translate.cpp EmitPrologue): the
+            // draw's user-data copy is not the value the shader reads.
+            if (var.index == vertex_->base_vertex_sgpr) {
+                SetValue(id, VertexBuiltin(spv::BuiltIn::BaseVertex), type);
+                return;
+            }
+            if (var.index == vertex_->base_instance_sgpr) {
+                SetValue(id, VertexBuiltin(spv::BuiltIn::BaseInstance), type);
+                return;
+            }
+        }
         if (stage_ == Stage::Compute && compute_ != nullptr &&
             var.index >= compute_->user_data_dwords) {
             // The system SGPRs after the user data start with the workgroup ids, one per
@@ -460,17 +473,81 @@ void Builder::MaterializeEntry(u32 id) {
             SetValue(id, Undef(type), type);
             return;
         }
-        const Sirit::Id input = VertexInputVar(var.index);
-        const Sirit::Id pointer_type = Ptr(spv::StorageClass::Input, Vec(T(Basic::F32), 4));
-        const Sirit::Id pointer = module_.OpAccessChain(
-            Ptr(spv::StorageClass::Input, T(Basic::F32)), input, ConstU32(var.index & 3));
-        const Sirit::Id component = module_.OpLoad(T(Basic::F32), pointer);
-        SetValue(id, module_.OpBitcast(T(Basic::U32), component), type);
-        (void)pointer_type;
+        SetValue(id, VertexInputValue(var.index), type);
         return;
     }
     }
     SetValue(id, Undef(type), type);
+}
+
+Sirit::Id Builder::VertexInputValue(u32 vgpr) {
+    if (vertex_ != nullptr) {
+        // The fetch shader's stores win over the prologue: a program's first reads see the
+        // attribute the V# load wrote, and an attribute that overlaps v0..v3 hides the id the
+        // prologue wrote there (EmitFetch runs after EmitPrologue in translate.cpp).
+        for (auto it = vertex_->attributes.rbegin(); it != vertex_->attributes.rend(); ++it) {
+            if (vgpr < it->dest_vgpr || vgpr - it->dest_vgpr >= 4) {
+                continue;
+            }
+            const u32 selector = u32(it->swizzle.array[vgpr - it->dest_vgpr]);
+            if (selector == u32(Gcn::CompSwizzle::Zero)) {
+                return ConstU32(0);
+            }
+            if (selector == u32(Gcn::CompSwizzle::One)) {
+                return ConstU32(0x3F800000u); // 1.0f
+            }
+            if (selector < u32(Gcn::CompSwizzle::Red)) {
+                // The V#'s reserved selects 2 and 3 read zero: the old ApplySwizzle shuffles
+                // them out of the constant vector, whose third and fourth lanes are zero.
+                return ConstU32(0);
+            }
+            return AsU32(VertexAttributeComponent(*it, selector - u32(Gcn::CompSwizzle::Red)));
+        }
+        const Sirit::Id u32_type = T(Basic::U32);
+        switch (vgpr) {
+        case 0: {
+            const Sirit::Id vertex_id = VertexBuiltin(spv::BuiltIn::VertexIndex);
+            if (!vertex_->subtract_base_vertex) {
+                return vertex_id;
+            }
+            return module_.OpISub(u32_type, vertex_id, VertexBuiltin(spv::BuiltIn::BaseVertex));
+        }
+        case 1:
+        case 2: {
+            const u32 ordinal = vgpr - 1;
+            if (vertex_->num_input_vgprs <= ordinal) {
+                return Undef(u32_type);
+            }
+            const u32 step_rate = vgpr == 1 ? vertex_->step_rate_0 : vertex_->step_rate_1;
+            if (step_rate == 0) {
+                return ConstU32(0);
+            }
+            return module_.OpUDiv(u32_type, VertexBuiltin(spv::BuiltIn::InstanceIndex),
+                                  ConstU32(step_rate));
+        }
+        case 3: {
+            if (vertex_->num_input_vgprs <= 2) {
+                return Undef(u32_type);
+            }
+            const Sirit::Id instance_id = VertexBuiltin(spv::BuiltIn::InstanceIndex);
+            if (!vertex_->subtract_base_instance) {
+                return instance_id;
+            }
+            return module_.OpISub(u32_type, instance_id,
+                                  VertexBuiltin(spv::BuiltIn::BaseInstance));
+        }
+        default:
+            // Neither the fetch shader nor the prologue writes this register.
+            return Undef(u32_type);
+        }
+    }
+    // No draw state (a synthetic module, the shadow translator): the old generic attribute
+    // form, location = vgpr / 4.
+    const Sirit::Id input = VertexInputVar(vgpr);
+    const Sirit::Id pointer = module_.OpAccessChain(Ptr(spv::StorageClass::Input, T(Basic::F32)),
+                                                    input, ConstU32(vgpr & 3));
+    const Sirit::Id component = module_.OpLoad(T(Basic::F32), pointer);
+    return NoteType(module_.OpBitcast(T(Basic::U32), component), T(Basic::U32));
 }
 
 } // namespace GcnV2::Spirv

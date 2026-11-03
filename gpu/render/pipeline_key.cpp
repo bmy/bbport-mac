@@ -479,9 +479,6 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             key.num_samples = key.depth_samples;
         }
     }
-    // BB_SHADER_V2=on: the pair gate runs after the fixed-function key is complete, so the
-    // modules it swaps in are compiled for this draw's state.
-    TryV2Stages(sel);
     return true;
 }
 
@@ -518,8 +515,16 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
+        // The vertex stage at its fixed start (Shader::Backend::VertexStart); the next stage
+        // continues after the ones before it.
+        const bool vertex = stage_out == SwStage::Vertex;
+        const auto before = binding;
+        binding = Shader::Backend::StageStart(vertex, binding);
         std::tie(sel.infos[out], sel.modules[out], fetch_shader, key.stage_hashes[out]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
+        if (vertex) {
+            binding = before;
+        }
         if (!sel.infos[out]) {
             not_a_program |= !sel.worker; // its fetch shader does not decode (GetProgram)
             key.stage_hashes[out] = 0;
@@ -617,6 +622,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                 GcnToVk::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
         }
     }
+    // BB_SHADER_V2=on: replace the pair with v2 modules when the whole draw-state gate agrees;
+    // otherwise the old modules (and their pipeline key) stay and the refusal is counted.
+    TryV2Stages(sel);
     return true;
 }
 

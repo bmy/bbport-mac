@@ -20,7 +20,7 @@ struct StageSpecialization;
 namespace Vulkan::PipelineStore {
 
 /// Increment the one whose layout changes.
-constexpr u32 ShaderBinaryVersion = 24u; // paged records read once, a lookup per page (PagedDwords)
+constexpr u32 ShaderBinaryVersion = 25u; // the vertex stage at a fixed binding start (VertexStart)
 constexpr u32 ShaderMetaVersion = 8u;    // the object motion buffer addresses
 constexpr u32 PipelineKeyVersion = 6u;   // GraphicsPipelineKey::v2_stages
 

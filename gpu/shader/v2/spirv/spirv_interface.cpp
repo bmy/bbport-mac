@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport translator v2, step 5: the shader interface. Vertex VGPR entry values are generic
-// attributes (location = vgpr / 4, component = vgpr % 4); fragment VINTRP attributes are
+// bbport translator v2, step 5: the shader interface. Vertex VGPR entry values are the fetch
+// shader's attributes (location = the fetch attribute's semantic, the old backend's vertex input
+// state) or the old prologue's vertex/instance ids; fragment VINTRP attributes are
 // location = attribute and are smooth-interpolated vec4 inputs. EXP targets become gl_Position,
 // gl_FragDepth or numbered color/parameter outputs.
+#include <algorithm>
+
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -278,6 +281,219 @@ Sirit::Id Builder::ComputeBuiltin(spv::BuiltIn builtin, u32 component) {
     }
     return module_.OpCompositeExtract(T(Basic::U32), module_.OpLoad(Vec(T(Basic::U32), 3), var),
                                       component);
+}
+
+Sirit::Id Builder::VertexAttributeVar(const VertexInputAttribute& attribute) {
+    if (const auto it = vertex_attribute_vars_.find(attribute.location);
+        it != vertex_attribute_vars_.end()) {
+        return it->second;
+    }
+    const Sirit::Id component =
+        Gcn::GetNumberClass(attribute.number_format) == Gcn::NumberClass::Sint ? T(Basic::I32)
+        : Gcn::GetNumberClass(attribute.number_format) == Gcn::NumberClass::Uint
+            ? T(Basic::U32)
+            : T(Basic::F32);
+    const Sirit::Id type = Vec(component, 4);
+    const Sirit::Id var =
+        module_.AddGlobalVariable(Ptr(spv::StorageClass::Input, type), spv::StorageClass::Input);
+    module_.Name(var, "vs_in_attr" + std::to_string(attribute.location));
+    module_.Decorate(var, spv::Decoration::Location, attribute.location);
+    vertex_attribute_vars_.emplace(attribute.location, var);
+    AddInterface(var);
+    return var;
+}
+
+Sirit::Id Builder::VertexAttributeComponent(const VertexInputAttribute& attribute, u32 component) {
+    const Sirit::Id var = VertexAttributeVar(attribute);
+    const Sirit::Id component_type =
+        Gcn::GetNumberClass(attribute.number_format) == Gcn::NumberClass::Sint ? T(Basic::I32)
+        : Gcn::GetNumberClass(attribute.number_format) == Gcn::NumberClass::Uint
+            ? T(Basic::U32)
+            : T(Basic::F32);
+    const Sirit::Id pointer = module_.OpAccessChain(
+        Ptr(spv::StorageClass::Input, component_type), var, ConstU32(component));
+    const Sirit::Id loaded = NoteType(module_.OpLoad(component_type, pointer), component_type);
+    // The fetch shader converts the loaded value to float (the number conversion) before the
+    // swizzle, exactly as EmitFetch (translate.cpp) does for every component.
+    return ReadComponentConversion(loaded, attribute.number_conversion);
+}
+
+Sirit::Id Builder::VertexBuiltin(spv::BuiltIn builtin) {
+    const u32 key = u32(builtin);
+    Sirit::Id& var = vertex_builtin_vars_[key];
+    if (var.value == 0) {
+        if (builtin == spv::BuiltIn::BaseVertex || builtin == spv::BuiltIn::BaseInstance) {
+            // Only a module that reads a draw parameter declares the capability: a device
+            // without shaderDrawParameters (the feature is requested, not required) could not
+            // create the pipeline of any vertex module otherwise, and a program that does not
+            // use the builtin does not need it. The old backend declares it per load too.
+            module_.AddExtension("SPV_KHR_shader_draw_parameters");
+            module_.AddCapability(spv::Capability::DrawParameters);
+        }
+        var = module_.AddGlobalVariable(Ptr(spv::StorageClass::Input, T(Basic::U32)),
+                                        spv::StorageClass::Input);
+        if (builtin == spv::BuiltIn::VertexIndex) {
+            module_.Name(var, "gl_VertexIndex");
+        } else if (builtin == spv::BuiltIn::InstanceIndex) {
+            module_.Name(var, "gl_InstanceIndex");
+        } else if (builtin == spv::BuiltIn::BaseVertex) {
+            module_.Name(var, "gl_BaseVertex");
+        } else {
+            module_.Name(var, "gl_BaseInstance");
+        }
+        module_.Decorate(var, spv::Decoration::BuiltIn, builtin);
+        AddInterface(var);
+    }
+    return module_.OpLoad(T(Basic::U32), var);
+}
+
+Sirit::Id Builder::PushData() {
+    if (push_data_var_.value == 0) {
+        const Sirit::Id f32_type = T(Basic::F32);
+        const Sirit::Id u32_type = T(Basic::U32);
+        // The runtime's Shader::PushData: the viewport's offset and scale first, then (past the
+        // user data and the buffer offsets) motion_param at byte 120. The old backend declares
+        // the whole struct; this block names the members a vertex module reads, so its size
+        // stops at the last one (124 bytes of the range's 128).
+        const std::array<Sirit::Id, 5> members{f32_type, f32_type, f32_type, f32_type, u32_type};
+        const Sirit::Id block = module_.TypeStruct(std::span<const Sirit::Id>(members));
+        module_.Decorate(block, spv::Decoration::Block);
+        module_.Name(block, "PushData");
+        for (u32 i = 0; i < 4; ++i) {
+            module_.MemberDecorate(block, i, spv::Decoration::Offset, 4u * i);
+        }
+        module_.MemberDecorate(block, 4, spv::Decoration::Offset, 120u);
+        push_data_var_ = module_.AddGlobalVariable(Ptr(spv::StorageClass::PushConstant, block),
+                                                   spv::StorageClass::PushConstant);
+        module_.Name(push_data_var_, "push_data");
+        // Not in the entry point's interface: the module is SPIR-V 1.3, where only Input and
+        // Output variables are listed (the old backend's 1.6 module lists this one).
+    }
+    return push_data_var_;
+}
+
+Sirit::Id Builder::ViewportPushValue(u32 index) {
+    const Sirit::Id pointer = module_.OpAccessChain(Ptr(spv::StorageClass::PushConstant,
+                                                        T(Basic::F32)),
+                                                    PushData(), ConstU32(index));
+    return module_.OpLoad(T(Basic::F32), pointer);
+}
+
+Sirit::Id Builder::MotionParam() {
+    const Sirit::Id pointer = module_.OpAccessChain(Ptr(spv::StorageClass::PushConstant,
+                                                        T(Basic::U32)),
+                                                    PushData(), ConstU32(4));
+    return module_.OpLoad(T(Basic::U32), pointer);
+}
+
+void Builder::EmitUiEdgeStretch() {
+    const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id u32 = T(Basic::U32);
+    const Sirit::Id b1 = T(Basic::Bool);
+    const Sirit::Id param = MotionParam();
+    const Sirit::Id zero = ConstU32(0);
+    const Sirit::Id on = module_.OpINotEqual(b1, param, zero);
+    // The edges the game's screen has in the output, normalized: x in the high 16 bits, y in
+    // bits 1..15; bit 0 says clip-space +y is the bottom.
+    const Sirit::Id ex = module_.OpFMul(
+        f32, module_.OpConvertUToF(f32, module_.OpShiftRightLogical(u32, param, ConstU32(16u))),
+        ConstF32(1.0f / 65535.0f));
+    const Sirit::Id ey = module_.OpFMul(
+        f32,
+        module_.OpConvertUToF(
+            f32, module_.OpShiftRightLogical(
+                     u32, module_.OpBitwiseAnd(u32, param, ConstU32(65534u)), ConstU32(1u))),
+        ConstF32(1.0f / 32767.0f));
+    const Sirit::Id y_down =
+        module_.OpINotEqual(b1, module_.OpBitwiseAnd(u32, param, ConstU32(1u)), zero);
+    const Sirit::Id vec4 = Vec(f32, 4);
+    const Sirit::Id position = module_.OpLoad(vec4, PositionOutput());
+    const Sirit::Id x = module_.OpCompositeExtract(f32, position, 0u);
+    const Sirit::Id y = module_.OpCompositeExtract(f32, position, 1u);
+    const Sirit::Id w = module_.OpFAbs(f32, module_.OpCompositeExtract(f32, position, 3u));
+    // On the edge (within 0.002: a pixel of the 1080 lines, two of the 1920 columns) or past it.
+    const auto out = [&](Sirit::Id v, Sirit::Id edge) {
+        return module_.OpFOrdGreaterThanEqual(
+            b1, module_.OpFAbs(f32, v),
+            module_.OpFMul(f32, w, module_.OpFSub(f32, edge, ConstF32(0.002f))));
+    };
+    // On the edge only (up to two pixels past it: Scaleform's anti-aliasing fringe).
+    const auto at = [&](Sirit::Id v, Sirit::Id edge) {
+        return module_.OpLogicalAnd(
+            b1, out(v, edge),
+            module_.OpFOrdLessThanEqual(
+                b1, module_.OpFAbs(f32, v),
+                module_.OpFMul(f32, w, module_.OpFAdd(f32, edge, ConstF32(0.004f)))));
+    };
+    const Sirit::Id towards_bottom =
+        module_.OpSelect(f32, y_down, y, module_.OpFNegate(f32, y));
+    const Sirit::Id lower = module_.OpFOrdGreaterThan(
+        b1, towards_bottom, module_.OpFMul(f32, w, ConstF32(0.4f)));
+    const Sirit::Id corner = module_.OpLogicalAnd(b1, out(x, ex), out(y, ey));
+    const Sirit::Id snap_x = module_.OpLogicalAnd(
+        b1, on, module_.OpLogicalOr(b1, corner, module_.OpLogicalAnd(b1, lower, at(x, ex))));
+    const Sirit::Id snap_y = module_.OpLogicalAnd(b1, on, corner);
+    // v * |w| / |v|: the output's edge on v's side.
+    const auto snap = [&](Sirit::Id v, Sirit::Id when) {
+        return module_.OpSelect(
+            f32, when,
+            module_.OpFDiv(f32, module_.OpFMul(f32, v, w), module_.OpFAbs(f32, v)), v);
+    };
+    module_.OpStore(PositionOutput(), module_.OpCompositeInsert(
+                                          vec4, snap(y, snap_y),
+                                          module_.OpCompositeInsert(vec4, snap(x, snap_x),
+                                                                    position, 0u),
+                                          1u));
+}
+
+void Builder::EmitVertexEpilogue() {
+    if (stage_ != Stage::Vertex || vertex_ == nullptr) {
+        return;
+    }
+    const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id vec4 = Vec(f32, 4);
+    // Depth first, then the window-to-clip conversion, as the old backend's EmitEpilogue
+    // (emit_spirv_special.cpp): the second pass rewrites x and y only, so the order of the two
+    // transforms does not change z, but keeping it identical rules out a difference.
+    if (vertex_->depth_negative_one_to_one) {
+        const Sirit::Id position = module_.OpLoad(vec4, PositionOutput());
+        const Sirit::Id z = module_.OpCompositeExtract(f32, position, 2u);
+        const Sirit::Id w = module_.OpCompositeExtract(f32, position, 3u);
+        const Sirit::Id depth =
+            module_.OpFMul(f32, module_.OpFAdd(f32, z, w), ConstF32(0.5f));
+        module_.OpStore(PositionOutput(), module_.OpCompositeInsert(vec4, depth, position, 2u));
+    }
+    if (vertex_->clip_disabled) {
+        const Sirit::Id position = module_.OpLoad(vec4, PositionOutput());
+        const Sirit::Id x = module_.OpCompositeExtract(f32, position, 0u);
+        const Sirit::Id y = module_.OpCompositeExtract(f32, position, 1u);
+        const Sirit::Id z = module_.OpCompositeExtract(f32, position, 2u);
+        const Sirit::Id w = module_.OpCompositeExtract(f32, position, 3u);
+        const Sirit::Id xoffset = ViewportPushValue(0);
+        const Sirit::Id yoffset = ViewportPushValue(1);
+        const Sirit::Id xscale = ViewportPushValue(2);
+        const Sirit::Id yscale = ViewportPushValue(3);
+        // The viewport is the maximum the host allows, the window coordinates the program
+        // writes are relative to it (the old frontend reads the same two profile limits).
+        const Sirit::Id viewport_w =
+            ConstF32(float(std::min<u32>(vertex_->max_viewport_width / 2, 8_KB)));
+        const Sirit::Id viewport_h =
+            ConstF32(float(std::min<u32>(vertex_->max_viewport_height / 2, 8_KB)));
+        const Sirit::Id window_x =
+            module_.OpFAdd(f32, module_.OpFMul(f32, x, xscale), xoffset);
+        const Sirit::Id ndc_x =
+            module_.OpFSub(f32, module_.OpFDiv(f32, window_x, viewport_w), ConstF32(1.0f));
+        const Sirit::Id window_y =
+            module_.OpFAdd(f32, module_.OpFMul(f32, y, yscale), yoffset);
+        const Sirit::Id ndc_y =
+            module_.OpFSub(f32, module_.OpFDiv(f32, window_y, viewport_h), ConstF32(1.0f));
+        const Sirit::Id converted =
+            module_.OpCompositeConstruct(vec4, std::array<Sirit::Id, 4>{ndc_x, ndc_y, z, w});
+        module_.OpStore(PositionOutput(), converted);
+    } else {
+        // Any vertex shader can draw the UI; outside it motion_param is 0 and this is a no-op.
+        EmitUiEdgeStretch();
+    }
 }
 
 } // namespace GcnV2::Spirv

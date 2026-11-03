@@ -74,6 +74,9 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             return forget(); // another program at that address
         }
         reason = 4;
+        const bool vertex = s.sw == SwStage::Vertex;
+        const auto before = binding;
+        binding = Shader::Backend::StageStart(vertex, binding);
         const auto& runtime_info = BuildRuntimeInfo(sel, s.hw, s.sw);
         Program& program = *s.program;
         if (!RefreshProgramInfo(program, params, false)) {
@@ -88,6 +91,9 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         }
         info.AddBindings(binding);
         program.last_used = s.perm;
+        if (vertex) {
+            binding = before;
+        }
     }
     const auto vs = std::ranges::find(r.stages, SwStage::Vertex, &RememberedSelection::Stage::sw);
     const bool motion = MotionPossible(regs) &&

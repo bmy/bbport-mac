@@ -50,7 +50,7 @@ public:
             Stage stage, const VertexExportMap* exports, u32 subgroup_size,
             const ComputeInfo* compute, const GeometryInfo* geometry,
             const TessellationInfo* tess, u32 user_data_binding,
-            u32 resource_binding_base);
+            const VertexStageInfo* vertex, u32 resource_binding_base);
 
     [[nodiscard]] bool Run(std::vector<u32>& out, Error* error);
 
@@ -237,6 +237,21 @@ private:
     Sirit::Id SamplerVar(u32 slot);
     Sirit::Id ImageType(const Plan::Resource& resource);
     Sirit::Id VertexInputVar(u32 vgpr);
+    /// The entry value of a vertex-class VGPR: an attribute the fetch shader loads, or the old
+    /// prologue's vertex/instance id (v0..v3).
+    Sirit::Id VertexInputValue(u32 vgpr);
+    Sirit::Id VertexAttributeVar(const VertexInputAttribute& attribute);
+    Sirit::Id VertexAttributeComponent(const VertexInputAttribute& attribute, u32 component);
+    Sirit::Id VertexBuiltin(spv::BuiltIn builtin);
+    Sirit::Id PushData();
+    Sirit::Id ViewportPushValue(u32 index);
+    Sirit::Id MotionParam();
+    /// The old frontend's vertex epilogue: the depth range, the clip-space conversion or the
+    /// UI's corner snap.
+    void EmitVertexEpilogue();
+    /// UiComposition::EdgeParam: a vertex on the game's 16:9 screen edge goes to the output's
+    /// edge (emit_spirv_special.cpp, EmitUiEdgeStretch).
+    void EmitUiEdgeStretch();
     Sirit::Id InterpInputVar(u32 attr);
     Sirit::Id GeometryInputVar(u32 location);
     Sirit::Id GeometryInputComponent(u32 location, Sirit::Id vertex, u32 component);
@@ -279,6 +294,7 @@ private:
     const ComputeInfo* compute_ = nullptr;
     const GeometryInfo* geometry_ = nullptr;
     const TessellationInfo* tess_ = nullptr;
+    const VertexStageInfo* vertex_ = nullptr;
 
     Sirit::Module module_;
 
@@ -365,6 +381,9 @@ private:
     std::unordered_map<u32, std::vector<u32>> mem_results_;
 
     std::unordered_map<u32, Sirit::Id> vertex_inputs_;
+    std::unordered_map<u32, Sirit::Id> vertex_attribute_vars_; ///< by input location
+    std::unordered_map<u32, Sirit::Id> vertex_builtin_vars_;   ///< by spv::BuiltIn
+    Sirit::Id push_data_var_ = {};
     std::unordered_map<u32, Sirit::Id> interp_inputs_;
     std::unordered_map<u32, Sirit::Id> geometry_inputs_; ///< geometry param location
     std::unordered_map<u32, Sirit::Id> tess_patch_vars_; ///< key: attribute | output << 8

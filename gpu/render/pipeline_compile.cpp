@@ -62,6 +62,7 @@ extern char** environ;
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
 #include "shader/runtime_info.h"
+#include "shader/v2/spirv/spirv.h"
 #include "upscale/motion_history.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
@@ -173,16 +174,21 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     used_prepared = nullptr;
     NoteDrawTarget(liverpool->regs);
     if (prepared) {
-        if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
-            used_prepared = prepared;
-            return pipeline;
+        // BB_SHADER_V2=on: the workers select the old modules; their prepared pipeline would
+        // never be the v2 one. (The v2 experiment pays a full re-selection per draw.)
+        if (!ShaderV2::Enabled()) {
+            if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
+                used_prepared = prepared;
+                return pipeline;
+            }
         }
     }
     // The previous draw's selection while it holds (pipeline_select_fast.cpp); BB_PIPELINE_MEMO=2
     // makes the full one too and compares. Without dynamic vertex input the key is specialized on
     // the vertex attributes' formats read through user data (the specialization check does not
     // compare them), so there the full selection is used.
-    const bool remember = select_regs && !indirect && instance.IsVertexInputDynamicState();
+    const bool remember = select_regs && !indirect && instance.IsVertexInputDynamicState() &&
+                          !ShaderV2::Enabled();
     sel.draw_indirect_params = params;
     const GraphicsPipeline* fast = remember ? TryRememberedSelection() : nullptr;
     if (fast && RegsState::Mode() != 2) {
@@ -430,25 +436,32 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     return it->second.get();
 }
 
-void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u32> code) {
+void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u32> code,
+                                    u64 stage_state,
+                                    const GcnV2::Spirv::VertexStageInfo* vertex) {
     if (!ShaderV2::Enabled() || code.empty()) {
         return;
     }
     // Only the plain vertex and fragment stages of a Vs draw: the same hardware stages serve as
-    // the copy shader or a tessellation program in the other configurations.
-    if (info.sw_stage != Shader::SwStage::Vertex && info.sw_stage != Shader::SwStage::Fragment) {
+    // the copy shader or a tessellation evaluation program in the other configurations.
+    if (info.sw_stage != Shader::SwStage::Vertex &&
+        info.sw_stage != Shader::SwStage::Fragment) {
         return;
     }
-    const u64 key = HashCombine(info.pgm_hash, u64(info.hw_stage));
+    if (info.sw_stage == Shader::SwStage::Vertex && vertex == nullptr) {
+        return; // no draw state: a vertex module without the fetch/prologue would not be one
+    }
+    const u64 key = ShaderV2::StageHash(info.pgm_hash, u32(info.sw_stage), stage_state);
     if (!v2_checked.insert(key).second) {
         return;
     }
-    auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
-                                        instance.IsSubgroupSize64Supported()
-                                            ? 64
-                                            : instance.SubgroupSize());
+    auto generated =
+        ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)), vertex);
     if (!generated.ok) {
-        // Why an allowlist run took no program: one line per (program, stage), bounded.
+        // The same reason per draw, for the pair summary: the module is compiled once per key.
+        ShaderV2::NoteModuleRefusal(key, generated.reason);
+        // Why the allowlist run took no program: one line per (program, stage, draw state),
+        // bounded.
         static std::mutex reason_mutex;
         static std::unordered_set<u64> logged;
         std::scoped_lock lock{reason_mutex};
@@ -466,16 +479,15 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     v2_modules.emplace(key, V2ProgramModule{module, std::move(generated.descriptors)});
 }
 
-const V2ProgramModule* PipelineCache::FindV2Module(u64 pgm_hash,
-                                                   Shader::HwStage hw_stage) const {
-    const auto it = v2_modules.find(HashCombine(pgm_hash, u64(hw_stage)));
+const V2ProgramModule* PipelineCache::FindV2Module(u64 pgm_hash, u32 sw_stage,
+                                                   u64 stage_state) const {
+    const auto it = v2_modules.find(ShaderV2::StageHash(pgm_hash, sw_stage, stage_state));
     return it != v2_modules.end() ? &it->second : nullptr;
 }
 
 void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     auto& key = selection.graphics_key;
     key.v2_stages = 0;
-    selection.v2_descriptors.fill(nullptr);
     if (!ShaderV2::Enabled() || ShaderV2::OldSelectionForced() || !selection.regs) {
         return;
     }
@@ -487,26 +499,66 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     const auto* fs = selection.infos[u32(Shader::SwStage::Fragment)];
     if (vs == nullptr || fs == nullptr) {
         ShaderV2::NotePair(false, "missing_stage");
+        ShaderV2::NotePairDraw(vs != nullptr ? vs->pgm_hash : 0,
+                               fs != nullptr ? fs->pgm_hash : 0, "missing_stage");
         return;
     }
-    CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code);
-    CompileV2Module(*fs, Gcn::GetParams(regs.ps_program).code);
-    const auto* vs_module = FindV2Module(vs->pgm_hash, Shader::HwStage::Vertex);
-    const auto* fs_module = FindV2Module(fs->pgm_hash, Shader::HwStage::Fragment);
+    // The refused draw is counted per program pair, and the pair summary names the module
+    // refusal behind a missing module: which pair carries plan_buffer/plan_table is the unit
+    // the next slice is chosen from.
+    const auto refuse = [&](std::string reason) {
+        ShaderV2::NotePair(false, reason);
+        ShaderV2::NotePairDraw(vs->pgm_hash, fs->pgm_hash, std::move(reason));
+    };
+    // The vertex module depends on the fetch shader and the old prologue/epilogue registers:
+    // build that state first. Without it there is no equivalent module, so the VS stays old and
+    // the refusal is counted (the fragment stage can still go through v2 alone).
+    std::string vs_reason;
+    GcnV2::Spirv::VertexStageInfo vs_state{};
+    u64 vs_state_hash = 0;
+    const bool vs_state_ok = ShaderV2::BuildVertexStageInfo(
+        *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], profile, vs_state, vs_reason);
+    if (!vs_state_ok) {
+        // A copy: the pair detail below names the reason for a not_generated draw.
+        ShaderV2::NoteRefusal(vs_reason);
+    } else {
+        vs_state_hash = ShaderV2::VertexStageHash(vs_state);
+    }
+    CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code, vs_state_hash,
+                    vs_state_ok ? &vs_state : nullptr);
+    CompileV2Module(*fs, Gcn::GetParams(regs.ps_program).code, 0, nullptr);
+    const u64 vs_key = ShaderV2::StageHash(vs->pgm_hash, u32(vs->sw_stage), vs_state_hash);
+    const u64 fs_key = ShaderV2::StageHash(fs->pgm_hash, u32(fs->sw_stage), 0);
+    const auto* vs_module = vs_state_ok ? FindV2Module(vs->pgm_hash, u32(vs->sw_stage),
+                                                       vs_state_hash)
+                                        : nullptr;
+    const auto* fs_module = FindV2Module(fs->pgm_hash, u32(fs->sw_stage), 0);
     if (vs_module == nullptr && fs_module == nullptr) {
         ShaderV2::NotePair(false, "not_generated");
+        const std::string vs_why = vs_state_ok ? ShaderV2::ModuleRefusal(vs_key) : vs_reason;
+        const std::string fs_why = ShaderV2::ModuleRefusal(fs_key);
+        std::string detail = "not_generated";
+        if (!vs_why.empty()) {
+            detail += ":vs " + vs_why;
+        }
+        if (!fs_why.empty()) {
+            detail += ":ps " + fs_why;
+        }
+        ShaderV2::NotePairDraw(vs->pgm_hash, fs->pgm_hash, std::move(detail));
         return;
     }
-    // Mixed pairs: the stage the translator refuses keeps the old module. The other stage's v2
-    // module is bound alone; the interfaces must still agree (PairCompatible).
+    // Mixed pairs: the stage the translator refuses keeps the old module (its vertex fetch,
+    // interpolation state and epilogues are exactly what v2 does not emit yet). The other
+    // stage's v2 module is bound alone; the interfaces must still agree (PairCompatible).
     if (vs_module == nullptr && selection.modules[u32(Shader::SwStage::Vertex)] == nullptr) {
-        ShaderV2::NotePair(false, "missing_vertex_module");
+        refuse("missing_vertex_module");
         return;
     }
     if (fs_module == nullptr && selection.modules[u32(Shader::SwStage::Fragment)] == nullptr) {
-        ShaderV2::NotePair(false, "missing_fragment_module");
+        refuse("missing_fragment_module");
         return;
     }
+    std::string reason;
     u32 stages = 0;
     if (vs_module != nullptr) {
         stages |= 1u << u32(Shader::SwStage::Vertex);
@@ -514,30 +566,31 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     if (fs_module != nullptr) {
         stages |= 1u << u32(Shader::SwStage::Fragment);
     }
-    std::string reason;
     if (!ShaderV2::PairCompatible(*vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], *fs,
                                   selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile,
                                   stages, reason)) {
-        ShaderV2::NotePair(false, std::move(reason));
+        refuse(std::move(reason));
         return;
     }
     if (vs_module != nullptr) {
         selection.modules[u32(Shader::SwStage::Vertex)] = vs_module->module;
-        key.stage_hashes[u32(Shader::SwStage::Vertex)] =
-            ShaderV2::StageHash(vs->pgm_hash, u32(Shader::SwStage::Vertex));
+        key.stage_hashes[u32(Shader::SwStage::Vertex)] = vs_key;
+        stages |= 1u << u32(Shader::SwStage::Vertex);
     }
     if (fs_module != nullptr) {
         selection.modules[u32(Shader::SwStage::Fragment)] = fs_module->module;
-        key.stage_hashes[u32(Shader::SwStage::Fragment)] =
-            ShaderV2::StageHash(fs->pgm_hash, u32(Shader::SwStage::Fragment));
+        key.stage_hashes[u32(Shader::SwStage::Fragment)] = fs_key;
+        stages |= 1u << u32(Shader::SwStage::Fragment);
     }
     key.v2_stages = stages;
-    selection.v2_descriptors[u32(Shader::SwStage::Vertex)] =
-        vs_module != nullptr ? &vs_module->descriptors : nullptr;
-    selection.v2_descriptors[u32(Shader::SwStage::Fragment)] =
-        fs_module != nullptr ? &fs_module->descriptors : nullptr;
+    selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = vs_module != nullptr
+                                                                 ? &vs_module->descriptors
+                                                                 : nullptr;
+    selection.v2_descriptors[u32(Shader::SwStage::Fragment)] = fs_module != nullptr
+                                                                   ? &fs_module->descriptors
+                                                                   : nullptr;
     ShaderV2::NotePair(true, {});
-    // Which pair first drew on v2: the allowlist of a limited run comes from these lines.
+    // Which pair first drew on v2: the allowlist for a limited run comes from these lines.
     static std::mutex log_mutex;
     static std::unordered_set<u64> logged;
     static std::atomic<u32> log_count{0};
@@ -548,8 +601,9 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
                     static_cast<unsigned long long>(vs->pgm_hash),
                     vs_module != nullptr ? " v2" : " old",
                     static_cast<unsigned long long>(fs->pgm_hash),
-                    fs_module != nullptr ? " v2" : " old",
-                    vs_module != nullptr ? vs_module->descriptors.size() : 0,
+                    fs_module != nullptr ? " v2" : " old", vs_module != nullptr
+                                                               ? vs_module->descriptors.size()
+                                                               : 0,
                     fs_module != nullptr ? fs_module->descriptors.size() : 0);
     }
 }

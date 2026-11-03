@@ -227,6 +227,48 @@ struct VertexExportMap {
 [[nodiscard]] VertexExportMap
 VertexExportMapFromControl(const Gcn::VsOutputControl& control) noexcept;
 
+/// One fetch-shader attribute the vertex program reads as a Vulkan vertex input. The module
+/// declares a vec4 input of the V# number format's class at `location` (the fetch attribute's
+/// semantic: the old pipeline's vertex input state binds the same locations) and reproduces the
+/// fetch shader's load: the DST_SEL swizzle applied to the number-converted components, written
+/// to the destination VGPRs.
+struct VertexInputAttribute {
+    u32 location = 0;  ///< Vulkan input location (the fetch attribute's semantic)
+    u32 dest_vgpr = 0; ///< first VGPR the fetch shader writes (four dwords)
+    Gcn::NumberFormat number_format = Gcn::NumberFormat::Float; ///< the input variable's class
+    Gcn::NumberConversion number_conversion = Gcn::NumberConversion::None;
+    Gcn::CompMapping swizzle = Gcn::IdentityMapping;
+
+    bool operator==(const VertexInputAttribute&) const noexcept = default;
+};
+
+/// The vertex program's draw state besides its code: the fetch attributes (input locations,
+/// types, conversions) and the old frontend's prologue and epilogue registers. All of it is
+/// module content, so a module cache key must include every field.
+struct VertexStageInfo {
+    static constexpr u32 NoSgpr = ~0u;
+
+    std::vector<VertexInputAttribute> attributes;
+    u32 num_input_vgprs = 0;       ///< VGPR_COMP_CNT: v0..v3 are written up to this count
+    u32 step_rate_0 = 0;           ///< VGT_INSTANCE_STEP_RATE_0 (v1)
+    u32 step_rate_1 = 0;           ///< VGT_INSTANCE_STEP_RATE_1 (v2)
+    bool depth_negative_one_to_one = false; ///< the [-1,1] -> [0,1] position epilogue
+    bool clip_disabled = false;    ///< the window -> clip space position epilogue
+    /// The draw passes a base vertex (an SPI_SHADER_USER_DATA SGPR) and the fetch shader does
+    /// not add it: v0 is the vertex index without the base, as the old prologue computes it.
+    bool subtract_base_vertex = false;
+    /// The same for the base instance and v3.
+    bool subtract_base_instance = false;
+    /// The user-data SGPRs the old prologue overwrites with the Vulkan draw parameters; a
+    /// program reading them sees the builtin value, not the captured user data.
+    u32 base_vertex_sgpr = NoSgpr;
+    u32 base_instance_sgpr = NoSgpr;
+    u32 max_viewport_width = 0;  ///< the clipping-disabled epilogue's window scale
+    u32 max_viewport_height = 0;
+
+    bool operator==(const VertexStageInfo&) const noexcept = default;
+};
+
 /// Stage::Geometry builds the geometry module of an ES+GS pipeline: its ES-ring reads (MUBUF
 /// loads with both coherence bits) are the arrayed inputs the export stage writes, S_SENDMSG's
 /// GS emit/cut are OpEmitVertex/OpEndPrimitive, and its GS-VS ring stores are the outputs the
@@ -299,6 +341,7 @@ VertexExportMapFromControl(const Gcn::VsOutputControl& control) noexcept;
                             const GeometryInfo* geometry = nullptr,
                             const TessellationInfo* tess = nullptr,
                             u32 user_data_binding = 65535,
+                            const VertexStageInfo* vertex = nullptr,
                             u32 resource_binding_base = 0);
 
 } // namespace GcnV2::Spirv

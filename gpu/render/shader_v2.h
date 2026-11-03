@@ -20,6 +20,10 @@ struct Profile;
 struct RuntimeInfo;
 } // namespace Shader
 
+namespace GcnV2::Spirv {
+struct VertexStageInfo;
+} // namespace GcnV2::Spirv
+
 namespace Vulkan::ShaderV2 {
 
 /// The v2 resources bind above the old backend's sequential layout: a mixed pair keeps the old
@@ -84,17 +88,35 @@ struct Generated {
     u32 user_data_binding = UserDataBindingFragment;
 };
 
+/// The vertex program's draw state as the v2 VS module needs it: the fetch shader's attributes
+/// (locations, types, conversions), the old prologue's VGPR ids and the old epilogue's flags.
+/// Returns false with `reason` when that state cannot be reproduced (a fetch shader that does
+/// not decode, a base-vertex register the fetch shader disagrees about, an sRGB attribute).
+/// Every field is module content and belongs to the module and pipeline keys.
+[[nodiscard]] bool BuildVertexStageInfo(const Shader::Info& info,
+                                        const Shader::RuntimeInfo& runtime,
+                                        const Shader::Profile& profile,
+                                        GcnV2::Spirv::VertexStageInfo& out,
+                                        std::string& reason);
+
+/// The hash of the fields above: the v2 module of one program differs per vertex state.
+[[nodiscard]] u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info);
+
+/// Counts a module refusal the caller found before Generate (the same counters and summary as
+/// Generate's own refusals).
+void NoteRefusal(std::string reason);
+
 /// Translates one program with the v2 chain and applies the program-only slice gate. The old
-/// Info is read only to reject programs whose old form needs descriptors or a fetch shader.
-/// `user_data_binding` selects which stage's record the module reads; `subgroup_size` is the wave
-/// the runtime creates the pipeline with (the translator refuses anything but 64).
+/// Info is read only to reject programs whose old form needs descriptors (`BindablePlan`).
+/// `user_data_binding` selects which stage's record the module reads; `vertex` is the draw
+/// state of a Stage::Vertex program (null for the other stages and for synthetic modules).
 [[nodiscard]] Generated Generate(const Shader::Info& info, std::span<const u32> code,
                                  u32 user_data_binding = UserDataBindingFragment,
-                                 u32 subgroup_size = 0);
+                                 const GcnV2::Spirv::VertexStageInfo* vertex = nullptr);
 
 /// The pipeline key's stage hash of a v2 module: the old permutation hashes never select it,
-/// and two v2 programs of different hashes never share a pipeline.
-[[nodiscard]] u64 StageHash(u64 pgm_hash, u32 sw_stage);
+/// and two v2 programs (or one program with different vertex state) never share a pipeline.
+[[nodiscard]] u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state = 0);
 
 /// The draw-state half of the gate: a v2 VS/PS pair is equivalent to the old one only when the
 /// old epilogues, interpolation mapping and color exports are the identity this slice emits.
@@ -105,6 +127,15 @@ struct Generated {
 
 /// Statistics: a pair was bound to v2 modules, or refused for `reason` after both modules existed.
 void NotePair(bool used, std::string reason);
+
+/// Per-program-pair draw counts of the pair gate; the top pairs, with their dominant reason, are
+/// printed every 10 s because a run stopped by the benchmark wrapper loses the exit summary.
+void NotePairDraw(u64 vs_hash, u64 ps_hash, std::string reason);
+
+/// Why a v2 module was not generated for this StageHash key (once per key); empty when it was.
+void NoteModuleRefusal(u64 stage_hash, std::string reason);
+[[nodiscard]] std::string ModuleRefusal(u64 stage_hash);
+
 void PrintSummary();
 
 } // namespace Vulkan::ShaderV2

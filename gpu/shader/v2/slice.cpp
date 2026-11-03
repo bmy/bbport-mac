@@ -12,18 +12,6 @@ bool ContiguousMask(u32 mask) {
     return mask == 0 || (mask & (mask + 1)) == 0;
 }
 
-bool HasVertexInputs(const Ir::Program& program) {
-    for (const Ir::ValueInfo& value : program.values) {
-        if (value.kind != Ir::ValueKind::Entry || value.var == Ir::NoVar) {
-            continue;
-        }
-        if (Ir::VariableOf(value.var).kind == Ir::VarKind::Vgpr) {
-            return true;
-        }
-    }
-    return false;
-}
-
 } // namespace
 
 bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan, Spirv::Stage stage,
@@ -36,10 +24,6 @@ bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan, Spirv
     // the descriptor shapes it can rebuild from the user data and refuses the rest.
     if (program.memory_unsupported != 0) {
         reason = "memory_unsupported";
-        return false;
-    }
-    if (stage == Spirv::Stage::Vertex && HasVertexInputs(program)) {
-        reason = "vertex_inputs";
         return false;
     }
     for (const Ir::MemInfo& mem : program.mem) {

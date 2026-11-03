@@ -48,6 +48,10 @@ namespace Serialization {
 struct Archive;
 }
 
+namespace GcnV2::Spirv {
+struct VertexStageInfo;
+}
+
 namespace Vulkan {
 
 class Instance;
@@ -267,11 +271,12 @@ private:
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
     /// BB_SHADER_V2=on: translates a program for the v2 runtime adapter once and keeps the module
-    /// (keyed by program and hardware stage). Refusals are counted by ShaderV2.
-    void CompileV2Module(const Shader::Info& info, std::span<const u32> code);
+    /// (keyed by program, stage and the stage's draw state). Refusals are counted by ShaderV2.
+    void CompileV2Module(const Shader::Info& info, std::span<const u32> code, u64 stage_state,
+                         const GcnV2::Spirv::VertexStageInfo* vertex);
     /// The v2 module of a program and stage, or null when the gate refused it.
-    [[nodiscard]] const V2ProgramModule* FindV2Module(u64 pgm_hash,
-                                                      Shader::HwStage hw_stage) const;
+    [[nodiscard]] const V2ProgramModule* FindV2Module(u64 pgm_hash, u32 sw_stage,
+                                                      u64 stage_state) const;
     /// The pair half of the v2 gate: both stages' modules exist and fit this draw's state, so the
     /// selection swaps them in and marks the pipeline key. Counts refusals by reason.
     void TryV2Stages(PipelineSelection& sel);

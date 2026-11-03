@@ -70,11 +70,12 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  const Cfg::Dominators& dominators, const Cfg::Tree& tree,
                  const Plan::Plan& plan, Stage stage, const VertexExportMap* exports,
                  u32 subgroup_size, const ComputeInfo* compute, const GeometryInfo* geometry,
-                 const TessellationInfo* tess, u32 user_data_binding, u32 resource_binding_base)
+                 const TessellationInfo* tess, u32 user_data_binding,
+                 const VertexStageInfo* vertex, u32 resource_binding_base)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
       stage_{stage}, exports_{exports}, subgroup_size_{subgroup_size}, compute_{compute},
-      geometry_{geometry}, tess_{tess}, user_data_binding_{user_data_binding},
-      resource_binding_base_{resource_binding_base},
+      geometry_{geometry}, tess_{tess}, vertex_{vertex},
+      user_data_binding_{user_data_binding}, resource_binding_base_{resource_binding_base},
       module_{0x00010300u},
       ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
       cfg_of_ir_(program.blocks.size(), Cfg::NoBlock), loops_(cfg.blocks.size()),
@@ -646,6 +647,9 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     module_.AddCapability(spv::Capability::Shader);
     module_.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
     if (stage_ == Stage::Fragment) {
+        // The old backend's vertex prologue reads the draw parameters from the Vulkan builtins,
+        // not from the user data (translate.cpp EmitPrologue); VertexBuiltin declares
+        // SPV_KHR_shader_draw_parameters for the module that reads one (see there).
         // The export state (MRT format and component swizzle) is draw-time state, as in the old
         // frontend's BB_SPEC_CONST path: one module per program, the pipeline supplies the values
         // from its key. All ids are declared so the pipeline can pass one uniform block.
@@ -730,6 +734,10 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     EmitContinueBlocks(Cfg::NoBlock);
     EmitDeferredSplitMerges();
     module_.AddLabel(exit_label_);
+    // Every path that leaves the program reaches the exit block, so the old frontend's vertex
+    // epilogue belongs here: it rewrites the position the program stored (depth range, then the
+    // window-to-clip conversion), never the control flow.
+    EmitVertexEpilogue();
     module_.OpReturn();
     module_.OpFunctionEnd();
 
@@ -861,9 +869,9 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               Stage stage, std::vector<u32>& out, Error* error,
               const VertexExportMap* exports, u32 subgroup_size, const ComputeInfo* compute,
               const GeometryInfo* geometry, const TessellationInfo* tess,
-              u32 user_data_binding, u32 resource_binding_base) {
+              u32 user_data_binding, const VertexStageInfo* vertex, u32 resource_binding_base) {
     Builder builder{program, cfg, dominators, tree, plan, stage, exports, subgroup_size,
-                    compute, geometry, tess, user_data_binding, resource_binding_base};
+                    compute, geometry, tess, user_data_binding, vertex, resource_binding_base};
     return builder.Run(out, error);
 }
 

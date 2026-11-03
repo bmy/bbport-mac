@@ -1,0 +1,410 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport translator v2, step 5: SPIR-V types, constants, SSA value materialization and the
+// register values a program has on entry. SGPR entry values are ordinary wave-uniform loads
+// from the user-data block; VGPR entry values are vertex attributes, an unresolved VINTRP input,
+// or undef in a fragment program.
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
+#include "shader/v2/spirv/spirv_builder.h"
+
+namespace GcnV2::Spirv {
+
+Sirit::Id Builder::T(Basic basic) {
+    const u32 key = u32(basic);
+    if (const auto it = basic_types_.find(key); it != basic_types_.end()) {
+        return it->second;
+    }
+    Sirit::Id id{};
+    switch (basic) {
+    case Basic::Bool:
+        id = module_.TypeBool();
+        break;
+    case Basic::U8:
+        module_.AddCapability(spv::Capability::Int8);
+        id = module_.TypeUInt(8);
+        break;
+    case Basic::U16:
+        module_.AddCapability(spv::Capability::Int16);
+        id = module_.TypeUInt(16);
+        break;
+    case Basic::I16:
+        module_.AddCapability(spv::Capability::Int16);
+        id = module_.TypeSInt(16);
+        break;
+    case Basic::U32:
+        id = module_.TypeUInt(32);
+        break;
+    case Basic::I32:
+        id = module_.TypeSInt(32);
+        break;
+    case Basic::U64:
+        module_.AddCapability(spv::Capability::Int64);
+        id = module_.TypeUInt(64);
+        break;
+    case Basic::I64:
+        module_.AddCapability(spv::Capability::Int64);
+        id = module_.TypeSInt(64);
+        break;
+    case Basic::F16:
+        module_.AddCapability(spv::Capability::Float16);
+        id = module_.TypeFloat(16);
+        break;
+    case Basic::F32:
+        id = module_.TypeFloat(32);
+        break;
+    case Basic::F64:
+        module_.AddCapability(spv::Capability::Float64);
+        id = module_.TypeFloat(64);
+        break;
+    }
+    basic_types_.emplace(key, id);
+    return id;
+}
+
+Sirit::Id Builder::Vec(Sirit::Id component, u32 count) {
+    const u64 key = u64(component.value) | (u64(count) << 32);
+    if (const auto it = vector_types_.find(key); it != vector_types_.end()) {
+        return it->second;
+    }
+    const Sirit::Id id = module_.TypeVector(component, int(count));
+    vector_types_.emplace(key, id);
+    return id;
+}
+
+Sirit::Id Builder::Ptr(spv::StorageClass storage, Sirit::Id type) {
+    const u64 key = u64(u32(storage)) | (u64(type.value) << 32);
+    if (const auto it = pointer_types_.find(key); it != pointer_types_.end()) {
+        return it->second;
+    }
+    const Sirit::Id id = module_.TypePointer(storage, type);
+    pointer_types_.emplace(key, id);
+    return id;
+}
+
+Sirit::Id Builder::TypeOf(Ir::Type type) {
+    switch (type) {
+    case Ir::Type::U1:
+        return T(Basic::Bool);
+    case Ir::Type::B32:
+        return T(Basic::U32);
+    case Ir::Type::B64:
+        return T(Basic::U64);
+    case Ir::Type::F16:
+        return T(Basic::F16);
+    case Ir::Type::F32:
+        return T(Basic::F32);
+    case Ir::Type::F64:
+        return T(Basic::F64);
+    case Ir::Type::Undefined:
+        break;
+    }
+    return T(Basic::U32);
+}
+
+Sirit::Id Builder::SignedTypeOf(Ir::Type type) {
+    switch (type) {
+    case Ir::Type::B32:
+        return T(Basic::I32);
+    case Ir::Type::B64:
+        return T(Basic::I64);
+    case Ir::Type::F16:
+        return T(Basic::F16);
+    case Ir::Type::F32:
+        return T(Basic::F32);
+    case Ir::Type::F64:
+        return T(Basic::F64);
+    default:
+        return T(Basic::Bool);
+    }
+}
+
+Sirit::Id Builder::Undef(Sirit::Id type) {
+    if (const auto it = undefs_.find(type.value); it != undefs_.end()) {
+        return it->second;
+    }
+    const Sirit::Id id = module_.OpUndef(type);
+    undefs_.emplace(type.value, id);
+    spv_types_[id.value] = type;
+    return id;
+}
+
+Sirit::Id Builder::ConstInt(Sirit::Id type, u64 bits) {
+    const auto key = std::pair<u32, u64>{type.value, bits};
+    if (const auto it = constants_.find(key); it != constants_.end()) {
+        return it->second;
+    }
+    Sirit::Id id{};
+    if (type.value == T(Basic::Bool).value) {
+        id = bits != 0 ? module_.ConstantTrue(type) : module_.ConstantFalse(type);
+    } else if (type.value == T(Basic::U64).value || type.value == T(Basic::I64).value ||
+               type.value == T(Basic::F64).value) {
+        id = module_.Constant(type, std::uint64_t(bits));
+    } else {
+        // A 32-bit integer, a half, or a float: the literal is the raw word.
+        id = module_.Constant(type, std::uint32_t(bits));
+    }
+    constants_.emplace(key, id);
+    spv_types_[id.value] = type;
+    return id;
+}
+
+Sirit::Id Builder::ConstU32(u32 value) {
+    return ConstInt(T(Basic::U32), value);
+}
+
+Sirit::Id Builder::ConstU64(u64 value) {
+    return ConstInt(T(Basic::U64), value);
+}
+
+Sirit::Id Builder::ConstBool(bool value) {
+    return ConstInt(T(Basic::Bool), value ? 1 : 0);
+}
+
+Sirit::Id Builder::ConstF32(float value) {
+    return ConstInt(T(Basic::F32), std::bit_cast<u32>(value));
+}
+
+Sirit::Id Builder::SpvTypeOf(Sirit::Id value) const {
+    const auto it = spv_types_.find(value.value);
+    return it == spv_types_.end() ? Sirit::Id{} : it->second;
+}
+
+Sirit::Id Builder::NoteType(Sirit::Id value, Sirit::Id type) {
+    if (value.value != 0 && type.value != 0) {
+        spv_types_[value.value] = type;
+    }
+    return value;
+}
+
+u32 Builder::BasicWidth(Sirit::Id type) const {
+    for (u32 i = 0; i <= u32(Basic::F64); ++i) {
+        const auto it = basic_types_.find(i);
+        if (it == basic_types_.end() || it->second.value != type.value) {
+            continue;
+        }
+        switch (Basic(i)) {
+        case Basic::Bool: return 1;
+        case Basic::U8: return 8;
+        case Basic::U16:
+        case Basic::I16:
+        case Basic::F16: return 16;
+        case Basic::U32:
+        case Basic::I32:
+        case Basic::F32: return 32;
+        case Basic::U64:
+        case Basic::I64:
+        case Basic::F64: return 64;
+        }
+    }
+    return 0;
+}
+
+Sirit::Id Builder::As(Sirit::Id value, Sirit::Id type) {
+    const Sirit::Id from = SpvTypeOf(value);
+    if (value.value == 0 || from.value == 0 || from.value == type.value) {
+        return value;
+    }
+    if (from.value == T(Basic::Bool).value) {
+        // A predicate is not bit-castable to a number: materialize the 0/1 value instead.
+        const Sirit::Id result =
+            module_.OpSelect(type, value, ConstInt(type, 1), ConstInt(type, 0));
+        spv_types_[result.value] = type;
+        return result;
+    }
+    if (type.value == T(Basic::Bool).value) {
+        const Sirit::Id zero = ConstInt(from, 0);
+        const Sirit::Id result = module_.OpINotEqual(type, value, zero);
+        spv_types_[result.value] = type;
+        return result;
+    }
+    const u32 from_width = BasicWidth(from);
+    const u32 type_width = BasicWidth(type);
+    if (from_width != 0 && type_width != 0 && from_width != type_width) {
+        // OpBitcast cannot change the total bit width. Refuse instead of relying on the
+        // validator to reject the module: a width mismatch means the caller has the wrong IR type.
+        Fail("bitcast_width", std::to_string(from_width) + "->" + std::to_string(type_width));
+        return value;
+    }
+    const Sirit::Id result = module_.OpBitcast(type, value);
+    spv_types_[result.value] = type;
+    return result;
+}
+
+Sirit::Id Builder::AsU32(Sirit::Id value) {
+    return As(value, T(Basic::U32));
+}
+
+Sirit::Id Builder::AsI32(Sirit::Id value) {
+    return As(value, T(Basic::I32));
+}
+
+Sirit::Id Builder::AsU64(Sirit::Id value) {
+    return As(value, T(Basic::U64));
+}
+
+Sirit::Id Builder::AsI64(Sirit::Id value) {
+    return As(value, T(Basic::I64));
+}
+
+Sirit::Id Builder::AsF32(Sirit::Id value) {
+    return As(value, T(Basic::F32));
+}
+
+Sirit::Id Builder::AsF64(Sirit::Id value) {
+    return As(value, T(Basic::F64));
+}
+
+Sirit::Id Builder::AsF16(Sirit::Id value) {
+    return As(value, T(Basic::F16));
+}
+
+Sirit::Id Builder::BoolToU32(Sirit::Id value) {
+    if (SpvTypeOf(value).value == T(Basic::U32).value) {
+        return value;
+    }
+    const Sirit::Id result =
+        module_.OpSelect(T(Basic::U32), value, ConstU32(1), ConstU32(0));
+    spv_types_[result.value] = T(Basic::U32);
+    return result;
+}
+
+Sirit::Id Builder::U32ToBool(Sirit::Id value) {
+    const Sirit::Id result = module_.OpINotEqual(T(Basic::Bool), AsU32(value), ConstU32(0));
+    spv_types_[result.value] = T(Basic::Bool);
+    return result;
+}
+
+Sirit::Id Builder::Value(u32 id) {
+    if (id == Ir::NoValue || id >= values_.size()) {
+        ++forward_missing_;
+        return Undef(T(Basic::U32));
+    }
+    if (value_ready_[id] != 0) {
+        return values_[id];
+    }
+    if (program_.Value(id).kind == Ir::ValueKind::Entry) {
+        MaterializeEntry(id);
+        if (value_ready_[id] != 0) {
+            return values_[id];
+        }
+    }
+    ++forward_missing_;
+    if (missing_id_ == Ir::NoValue) {
+        missing_id_ = id;
+        const Ir::ValueInfo& info = program_.Value(id);
+        missing_what_ = "phase " + phase_ + " value " + std::to_string(id) + " kind " +
+                        std::to_string(u32(info.kind)) + " block " +
+                        std::to_string(info.block) + " type " + Ir::TypeName(info.type) +
+                        " used before definition";
+    }
+    return Undef(TypeOf(program_.Value(id).type));
+}
+
+Sirit::Id Builder::ValueOrUndef(u32 id) {
+    return Value(id);
+}
+
+void Builder::SetValue(u32 id, Sirit::Id spv, Sirit::Id type) {
+    if (id == Ir::NoValue || id >= values_.size()) {
+        return;
+    }
+    values_[id] = spv;
+    value_types_[id] = type;
+    value_ready_[id] = 1;
+    if (spv.value != 0 && type.value != 0) {
+        spv_types_[spv.value] = type;
+    }
+}
+
+Sirit::Id Builder::EntryValueOfVar(u32 var, Ir::Type type) {
+    if (var != Ir::NoVar) {
+        for (u32 id = 0; id < program_.values.size(); ++id) {
+            const Ir::ValueInfo& value = program_.values[id];
+            if (value.kind == Ir::ValueKind::Entry && value.var == var) {
+                return Value(id);
+            }
+        }
+    }
+    return Undef(TypeOf(type));
+}
+
+void Builder::MaterializeEntry(u32 id) {
+    const Ir::ValueInfo& value = program_.Value(id);
+    const Sirit::Id type = TypeOf(value.type);
+    if (value.var == Ir::NoVar) {
+        SetValue(id, Undef(type), type);
+        return;
+    }
+    const Ir::VarRef var = Ir::VariableOf(value.var);
+    switch (var.kind) {
+    case Ir::VarKind::Vcc:
+    case Ir::VarKind::Exec:
+    case Ir::VarKind::Scc:
+    case Ir::VarKind::M0:
+        SetValue(id, ConstInt(type, value.entry_bits), type);
+        return;
+    case Ir::VarKind::Sgpr: {
+        if (value.type != Ir::Type::B32) {
+            SetValue(id, Undef(type), type);
+            return;
+        }
+        if (stage_ == Stage::Compute && compute_ != nullptr &&
+            var.index >= compute_->user_data_dwords) {
+            // The system SGPRs after the user data start with the workgroup ids, one per
+            // enabled TGID dimension in X, Y, Z order (old frontend, translate.cpp:325-333).
+            // Anything after them (GDS base, scratch) is not modelled by this slice and stays
+            // undefined rather than reading a user-data word that is not there.
+            u32 ordinal = u32(var.index) - compute_->user_data_dwords;
+            for (u32 dim = 0; dim < 3; ++dim) {
+                if (!compute_->tgid_enable[dim]) {
+                    continue;
+                }
+                if (ordinal == 0) {
+                    SetValue(id, ComputeBuiltin(spv::BuiltIn::WorkgroupId, dim), type);
+                    return;
+                }
+                --ordinal;
+            }
+            SetValue(id, Undef(type), type);
+            return;
+        }
+        const Sirit::Id pointer_type = Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32));
+        const Sirit::Id pointer = module_.OpAccessChain(pointer_type, UserDataVar(), ConstU32(0),
+                                                        ConstU32(var.index));
+        SetValue(id, module_.OpLoad(T(Basic::U32), pointer), type);
+        return;
+    }
+    case Ir::VarKind::Vgpr: {
+        if (value.type != Ir::Type::B32) {
+            SetValue(id, Undef(type), type);
+            return;
+        }
+        if (stage_ == Stage::Compute) {
+            // V0..V2 are the local invocation id, as the old frontend's compute prologue.
+            SetValue(id, var.index < 3
+                              ? ComputeBuiltin(spv::BuiltIn::LocalInvocationId, var.index)
+                              : Undef(type),
+                     type);
+            return;
+        }
+        if (!IsVertexClass(stage_)) {
+            SetValue(id, Undef(type), type);
+            return;
+        }
+        const Sirit::Id input = VertexInputVar(var.index);
+        const Sirit::Id pointer_type = Ptr(spv::StorageClass::Input, Vec(T(Basic::F32), 4));
+        const Sirit::Id pointer = module_.OpAccessChain(
+            Ptr(spv::StorageClass::Input, T(Basic::F32)), input, ConstU32(var.index & 3));
+        const Sirit::Id component = module_.OpLoad(T(Basic::F32), pointer);
+        SetValue(id, module_.OpBitcast(T(Basic::U32), component), type);
+        (void)pointer_type;
+        return;
+    }
+    }
+    SetValue(id, Undef(type), type);
+}
+
+} // namespace GcnV2::Spirv

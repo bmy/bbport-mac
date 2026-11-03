@@ -277,6 +277,16 @@ target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic
     tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
 if (NOT WIN32)
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
+    # SPIRV-Tools: the Vulkan 1.1 validator for the v2 translator (shadow mode and spirv-check).
+    # The Windows cross-build has no target-architecture package and skips it: ValidationAvailable
+    # is then false and the shadow counts generated modules as unchecked, not valid.
+    pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)
+    if (SPIRV_TOOLS_FOUND)
+        target_link_libraries(bbgpu PRIVATE PkgConfig::SPIRV_TOOLS)
+        target_compile_definitions(bbgpu PRIVATE BB_HAVE_SPIRV_TOOLS=1)
+    else()
+        message(STATUS "v2 validation: off (SPIRV-Tools missing); shadow counts modules unchecked")
+    endif()
 endif()
 
 # Windows: the runtime (src/, C) and this library in one bb-probe.exe (on Linux build.sh links the
@@ -428,3 +438,32 @@ add_executable(srt-walker-fault-test EXCLUDE_FROM_ALL ../tests/test_srt_walker_f
 target_include_directories(srt-walker-fault-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
 target_compile_options(srt-walker-fault-test PRIVATE -UNDEBUG -Wall -Wextra)
 target_link_libraries(srt-walker-fault-test PRIVATE bbgpu)
+
+# The game's shader archives (PSARC/TTDAT) and the corpus scanner used by the v2 tools.
+add_executable(shader-scan-test EXCLUDE_FROM_ALL ../tests/test_shader_scan.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_compile_options(shader-scan-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(shader-scan-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_link_libraries(shader-scan-test PRIVATE bbgpu miniz::miniz)
+
+# The v2 translator on synthetic programs: CFG, IR, plan, SPIR-V and the validator.
+add_executable(gcn-spirv-test EXCLUDE_FROM_ALL ../tests/test_gcn_spirv.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_compile_options(gcn-spirv-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(gcn-spirv-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_link_libraries(gcn-spirv-test PRIVATE bbgpu)
+if (SPIRV_TOOLS_FOUND)
+    target_link_libraries(gcn-spirv-test PRIVATE PkgConfig::SPIRV_TOOLS)
+    target_compile_definitions(gcn-spirv-test PRIVATE BB_HAVE_SPIRV_TOOLS=1)
+endif()
+
+# The v2 SPIR-V generator on the whole corpus: generate and validate every module (no GPU).
+add_executable(spirv-check EXCLUDE_FROM_ALL ../tools/spirv_check.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_compile_options(spirv-check PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(spirv-check PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_link_libraries(spirv-check PRIVATE bbgpu)
+if (SPIRV_TOOLS_FOUND)
+    target_link_libraries(spirv-check PRIVATE PkgConfig::SPIRV_TOOLS)
+    target_compile_definitions(spirv-check PRIVATE BB_HAVE_SPIRV_TOOLS=1)
+endif()

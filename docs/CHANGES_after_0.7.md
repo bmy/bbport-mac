@@ -2,6 +2,11 @@
 
 Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborne_pc/releases/tag/0.7), for the next release.
 
+- **Own shader translator v2 (experimental, off by default)**: the GPU library now carries the
+  v2 GCN → SPIR-V chain (`gpu/shader/v2/`) and `BB_SHADER_V2=shadow`: every program the old path
+  compiles is translated again by v2, checked with SPIRV-Tools and discarded, so the game still
+  runs on the old translator. v2 needs a 64-lane subgroup and `spirv-check` scans a game's shader
+  archives without a GPU; the Windows cross-build, without SPIRV-Tools, reports modules unchecked.
 - **End-of-pipe labels written by the CPU by default**: the 2026-11-02 A/B found no gain from
   GPU-written labels (PC within the 1 % run-to-run noise, Deck median +0.9 % in noise), and they
   are the suspected cause of the heap corruption in #32; the CPU now writes them after the GPU.
@@ -229,6 +234,12 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
 
 ## Русский
 
+- **Собственный транслятор шейдеров v2 (экспериментально, по умолчанию выключен)**: в GPU-библиотеке
+  появилась цепочка v2 GCN → SPIR-V (`gpu/shader/v2/`) и `BB_SHADER_V2=shadow`: каждая программа,
+  которую компилирует старый путь, ещё раз переводится v2, проверяется SPIRV-Tools и
+  выбрасывается — игра по-прежнему идёт на старом трансляторе. v2 требует волну в 64 lane, а
+  `spirv-check` сканирует шейдерные архивы игры без GPU; в Windows-кросс-сборке без SPIRV-Tools
+  модули отмечаются как непроверенные.
 - **Метки конца конвейера по умолчанию пишет процессор**: A/B 2026-11-02 не нашёл выигрыша от
   GPU-меток (ПК в пределах 1 % шума между прогонами, Deck медиана +0,9 % в шуме), а также они —
   предполагаемая причина порчи кучи в #32; теперь метку после GPU пишет процессор.

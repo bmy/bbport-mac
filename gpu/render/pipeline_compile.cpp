@@ -56,6 +56,7 @@ extern char** environ;
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
 #include "render/shader_capture.h"
+#include "render/shader_v2_shadow.h"
 #include "render/vk_draw_prep.h"
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
@@ -466,6 +467,13 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const vk::ShaderModule module = CompileSPV(spv, instance.GetDevice());
     PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
     SetObjectName(instance.GetDevice(), module, GetShaderName(info.hw_stage, info.pgm_hash, perm_idx));
+    // BB_SHADER_V2=shadow: translate the same program with v2 and validate the module; the
+    // result is never bound. Off by default, so nothing is paid on the normal path. The wave
+    // size is the one the runtime's pipeline would ask for: requiredSubgroupSize = 64 when the
+    // device has subgroup-size control (Wave64), otherwise its default (32 on NVIDIA, where v2
+    // refuses).
+    const u32 subgroup_size = instance.IsSubgroupSize64Supported() ? 64 : instance.SubgroupSize();
+    ShaderV2Shadow::Try(info, runtime_info, code, subgroup_size);
     return module;
 }
 

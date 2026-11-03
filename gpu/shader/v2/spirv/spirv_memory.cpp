@@ -11,6 +11,7 @@
 
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/spirv/spirv_builder.h"
+#include "shader/abi_v2/spec_constants.h"
 
 namespace GcnV2::Spirv {
 
@@ -271,6 +272,10 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
 }
 
 bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    if (stage_ == Stage::Hull && mem.soffset_arg != Ir::NoArg &&
+        TessFactorBuffer(inst.args[mem.soffset_arg])) {
+        return EmitHullFactorStore(inst, mem);
+    }
     if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
         Plan::BufferFormat format;
         std::string detail;
@@ -934,17 +939,24 @@ Sirit::Id Builder::LdsVar() {
 }
 
 bool Builder::EmitBarrier() {
-    if (stage_ != Stage::Compute) {
+    if (stage_ != Stage::Compute && stage_ != Stage::Hull) {
         return Fail("barrier_stage", StageName(stage_));
     }
     // S_BARRIER waits for every wave of the workgroup and orders their LDS traffic. Vulkan's
-    // equivalent is a workgroup execution barrier with workgroup memory semantics: acquiring
-    // and releasing only LDS, not the buffer/image memory a later wait might order.
+    // equivalent is a workgroup execution barrier (control barriers are only legal in compute
+    // and tessellation control). A hull shader's invocations all belong to one patch, and the
+    // ordered traffic is the patch interface through invocation storage, so the memory scope
+    // is Invocation with no extra semantics: the Vulkan environment rejects Workgroup memory
+    // scope in a tessellation control shader with the GLSL450 memory model (the old backend
+    // emits the same barrier).
     const Sirit::Id scope = ConstU32(u32(spv::Scope::Workgroup));
+    const bool hull = stage_ == Stage::Hull;
+    const Sirit::Id memory = hull ? ConstU32(u32(spv::Scope::Invocation)) : scope;
     const Sirit::Id semantics =
-        ConstU32(u32(spv::MemorySemanticsMask::AcquireRelease) |
-                 u32(spv::MemorySemanticsMask::WorkgroupMemory));
-    module_.OpControlBarrier(scope, scope, semantics);
+        hull ? ConstU32(0u)
+             : ConstU32(u32(spv::MemorySemanticsMask::AcquireRelease) |
+                        u32(spv::MemorySemanticsMask::WorkgroupMemory));
+    module_.OpControlBarrier(scope, memory, semantics);
     return true;
 }
 
@@ -1086,6 +1098,47 @@ bool Builder::EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     return true;
 }
 
+Sirit::Id Builder::SwizzledComponent(const std::array<Sirit::Id, 4>& components, u32 mrt,
+                                     u32 dest) {
+    // CompMapping::Map: selectors 4..7 name a source component, anything else keeps the
+    // destination's own component (the old frontend's Table has Zero/One only as defaults).
+    const Sirit::Id selector = SpecConstantU32(Shader::AbiV2::ColorSwizzleSpecId(mrt, dest));
+    Sirit::Id result = components[dest];
+    for (u32 source = 0; source < components.size(); ++source) {
+        const Sirit::Id match =
+            module_.OpIEqual(T(Basic::Bool), selector, ConstU32(4u + source));
+        result = module_.OpSelect(T(Basic::F32), match, components[source], result);
+    }
+    return result;
+}
+
+Sirit::Id Builder::SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compressed) {
+    if (compressed) {
+        // A compressed export writes whole 16-bit pairs (R,G and B,A); format ABGR_FP16 keeps
+        // all four, and the gate refuses the other compressed formats.
+        return ConstBool(source < 2 ? (exp_mask & 1) != 0 : (exp_mask & 4) != 0);
+    }
+    if (((exp_mask >> source) & 1) == 0) {
+        return ConstBool(false);
+    }
+    // An uncompressed export keeps the components its format names (frontend export.cpp
+    // ExportedComponents). The format is draw state: one module serves every 32-bit target.
+    const Sirit::Id format = SpecConstantU32(Shader::AbiV2::ColorExportFormatSpecId(mrt));
+    Sirit::Id present = ConstBool(false);
+    for (const auto& [value, mask] :
+         {std::pair{u32(::Gcn::ShaderExportFormat::R_32), 0x1u},
+          std::pair{u32(::Gcn::ShaderExportFormat::GR_32), 0x3u},
+          std::pair{u32(::Gcn::ShaderExportFormat::AR_32), 0x9u},
+          std::pair{u32(::Gcn::ShaderExportFormat::ABGR_32), 0xFu},
+          std::pair{u32(::Gcn::ShaderExportFormat::ABGR_FP16), 0xFu}}) {
+        const Sirit::Id match =
+            module_.OpIEqual(T(Basic::Bool), format, ConstU32(value));
+        present = module_.OpSelect(T(Basic::Bool), match,
+                                   ConstBool(((mask >> source) & 1) != 0), present);
+    }
+    return present;
+}
+
 bool Builder::EmitExport(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const u32 target = mem.exp_target;
     if (mem.exp_en == 0) {
@@ -1106,7 +1159,7 @@ bool Builder::EmitExport(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             // mean, and dropping them would lose point size or clip/cull distances silently.
             return Fail("export_target", std::to_string(target));
         }
-        if (!IsVertexClass(stage_)) {
+        if (!IsVertexOutput(stage_)) {
             return Fail("export_stage", "system output outside a vertex program");
         }
         if ((mem.flags & Ir::MemCompr) != 0) {
@@ -1146,13 +1199,14 @@ bool Builder::EmitExport(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         return true;
     }
-    if ((mem.flags & Ir::MemCompr) != 0) {
+    const bool compressed = (mem.flags & Ir::MemCompr) != 0;
+    if (compressed && target >= 8) {
+        // The gate refuses compressed exports outside the MRTs (slice.cpp); a module that still
+        // has one writes the two components each pair names.
         Sirit::Id var{};
-        if (target < 8 && stage_ == Stage::Fragment) {
-            var = MrtOutput(target);
-        } else if (target >= 32 && IsVertexClass(stage_) && target - 32 < 32) {
+        if (target >= 32 && IsVertexOutput(stage_) && target - 32 < 32) {
             var = VertexOutput(target - 32);
-        } else if (target == 12 && IsVertexClass(stage_)) {
+        } else if (target == 12 && IsVertexOutput(stage_)) {
             var = PositionOutput();
         }
         if (var.value == 0) {
@@ -1173,15 +1227,67 @@ bool Builder::EmitExport(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     }
     if (target < 8) {
         if (stage_ != Stage::Fragment) {
+            // Keep the reason the compressed branch gave before it moved out of the MRTs.
+            if (compressed) {
+                return Fail("export_target", "compressed target " + std::to_string(target));
+            }
             return Fail("export_stage", "MRT in a vertex program");
         }
         const Sirit::Id var = MrtOutput(target);
-        for (u32 c = 0; c < 4; ++c) {
-            if ((mem.exp_en & (1u << c)) != 0) {
-                write(var, c, component(0));
+        std::array<Sirit::Id, 4> components{ConstF32(0.0f), ConstF32(0.0f), ConstF32(0.0f),
+                                            ConstF32(0.0f)};
+        if (compressed) {
+            // A compressed export writes whole 16-bit pairs: src0 is R,G and src1 is B,A. The
+            // pair is unpacked to the four float components and the colour buffer's swizzle
+            // orders the destinations, exactly as the old frontend's ExportComponents path.
+            if ((mem.exp_en & 1) != 0) {
+                const Sirit::Id pair = component(0);
+                components[0] = UnpackHalf(pair, false);
+                components[1] = UnpackHalf(pair, true);
                 data += 1;
             }
+            if ((mem.exp_en & 4) != 0) {
+                const Sirit::Id pair = component(0);
+                components[2] = UnpackHalf(pair, false);
+                components[3] = UnpackHalf(pair, true);
+            }
+        } else {
+            for (u32 c = 0; c < 4; ++c) {
+                if ((mem.exp_en & (1u << c)) != 0) {
+                    // The exported VGPR is a dword; the MRT vector is float, and the swizzle
+                    // selects whole components, so the bitcast must happen before the select.
+                    components[c] = AsF32(component(0));
+                    data += 1;
+                }
+            }
         }
+        // Several EXP instructions can write one MRT: a component this instruction does not
+        // export keeps the value the output had, so the whole vector is merged and stored once.
+        const Sirit::Id loaded = module_.OpLoad(Vec(T(Basic::F32), 4), var);
+        std::array<Sirit::Id, 4> present{};
+        for (u32 source = 0; source < 4; ++source) {
+            present[source] = SourcePresent(target, source, mem.exp_en, compressed);
+        }
+        std::array<Sirit::Id, 4> merged{};
+        for (u32 dest = 0; dest < 4; ++dest) {
+            const Sirit::Id previous =
+                module_.OpCompositeExtract(T(Basic::F32), loaded, dest);
+            const Sirit::Id swizzled = SwizzledComponent(components, target, dest);
+            Sirit::Id writes = present[dest];
+            const Sirit::Id selector =
+                SpecConstantU32(Shader::AbiV2::ColorSwizzleSpecId(target, dest));
+            for (u32 source = 0; source < 4; ++source) {
+                // The source component the swizzle names decides whether this destination is
+                // written (the format mask applies before the swizzle, as the old path does).
+                const Sirit::Id match =
+                    module_.OpIEqual(T(Basic::Bool), selector, ConstU32(4u + source));
+                writes = module_.OpSelect(T(Basic::Bool), match, present[source], writes);
+            }
+            merged[dest] =
+                module_.OpSelect(T(Basic::F32), writes, swizzled, previous);
+        }
+        module_.OpStore(var, module_.OpCompositeConstruct(
+                                 Vec(T(Basic::F32), 4), std::span<const Sirit::Id>(merged)));
         return true;
     }
     if (target == 8) {
@@ -1194,7 +1300,7 @@ bool Builder::EmitExport(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         return true;
     }
-    if (target == 12 && IsVertexClass(stage_)) {
+    if (target == 12 && IsVertexOutput(stage_)) {
         const Sirit::Id var = PositionOutput();
         for (u32 c = 0; c < 4; ++c) {
             if ((mem.exp_en & (1u << c)) != 0) {
@@ -1204,7 +1310,7 @@ bool Builder::EmitExport(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         return true;
     }
-    if (target >= 32 && IsVertexClass(stage_)) {
+    if (target >= 32 && IsVertexOutput(stage_)) {
         const u32 location = target - 32;
         if (location >= 32) {
             return Fail("export_param", std::to_string(target));

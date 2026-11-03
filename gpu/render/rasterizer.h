@@ -48,6 +48,10 @@ namespace Vulkan {
 class GraphicsPipeline;
 class Runtime;
 
+namespace ShaderV2 {
+class Verifier;
+}
+
 class Rasterizer {
 public:
     explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
@@ -393,8 +397,28 @@ private:
     /// pass (`jitter_eligible`: not a full-screen pass).
     void NoteUpscalerDraw(const GraphicsPipeline* pipeline);
     void ScaleToTarget(const GraphicsPipeline* pipeline);
+    /// BB_SHADER_V2=verify: everything the same draw needs to be recorded again (a direct draw's
+    /// counts, or an indirect draw's argument buffers and selection parameters).
+    struct VerifyDraw {
+        bool indirect = false;
+        u32 num_indices = 0;
+        u32 num_instances = 0;
+        u32 first_vertex = 0;
+        u32 first_instance = 0;
+        vk::Buffer args{};
+        u64 args_offset = 0;
+        u32 stride = 0;
+        u32 max_count = 0;
+        vk::Buffer counts{};
+        u64 counts_offset = 0;
+        DrawIndirectParams params{};
+    };
     void BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state, bool is_indexed,
-                   bool jitter_eligible);
+                   bool jitter_eligible, const VerifyDraw* verify = nullptr);
+    /// BB_SHADER_V2=verify: draws `pipeline`'s draw into two scratch targets, once with the old
+    /// pipeline and once with this one, and compares them after finishing the GPU.
+    void VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderState& state, bool is_indexed,
+                      const VerifyDraw& draw);
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                     bool is_indexed, u32 index_offset);
@@ -407,6 +431,7 @@ private:
         VAddr count; ///< the draw count, or 0 for max_count draws
         u32 stride;
         u32 max_count;
+        DrawIndirectParams params; ///< the selection's user-data offsets (verify's old pipeline)
     };
     /// Everything of an indirect draw after the pipeline selection (GPU thread or stage B).
     void DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
@@ -578,6 +603,9 @@ private:
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
+    /// BB_SHADER_V2=verify (shader_v2_verify.h): the scratch targets, host copies and the
+    /// per-program comparison. Null unless the mode is on.
+    std::unique_ptr<ShaderV2::Verifier> v2_verify;
     std::unique_ptr<Vbao> vbao; // bbport: GT-VBAO in place of the game's SSAO (docs/vbao.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images

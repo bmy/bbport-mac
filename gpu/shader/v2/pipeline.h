@@ -48,6 +48,7 @@ struct Translation {
                                     const Spirv::ComputeInfo* compute = nullptr,
                                     u32 user_data_binding = 65535,
                                     const Plan::BufferFormatFetcher* formats = nullptr,
-                                    const Spirv::GeometryInfo* geometry = nullptr);
+                                    const Spirv::GeometryInfo* geometry = nullptr,
+                                    u32 resource_binding_base = 0);
 
 } // namespace GcnV2

@@ -14,6 +14,8 @@
 #include "render/scheduler.h"
 #include "shader/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader/backend/spirv/emit_spirv_quad_rect.h"
+#include "shader/abi_v2/spec_constants.h"
+#include "shader/abi_v2/spec_constants.h"
 #include "shader/info.h"
 #include "shader/resource.h"
 #include "render/pipeline_cache.h"
@@ -72,6 +74,33 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
     u32 binding{};
     for (const Shader::Info* stage : stages) {
         if (!stage) {
+            continue;
+        }
+        // BB_SHADER_V2=on: the stage's layout is the v2 ABI's: set 0, the Plan resources at
+        // their slots and its flattened user data as a storage buffer above the old backend's
+        // bindings (ShaderV2::BindingBase), so a mixed pair never aliases them.
+        if ((v2_stages & (1u << u32(stage->sw_stage))) != 0) {
+            bindings.push_back({
+                .binding = ShaderV2::UserDataBinding(u32(stage->sw_stage)),
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1,
+                .stageFlags = SwStageBits[u32(stage->sw_stage)],
+            });
+            for (const auto& descriptor : v2_descriptors[u32(stage->sw_stage)]) {
+                bindings.push_back({
+                    .binding = descriptor.binding,
+                    .descriptorType =
+                        descriptor.kind == ShaderV2::DescriptorKind::Sampler
+                            ? vk::DescriptorType::eSampler
+                            : descriptor.kind == ShaderV2::DescriptorKind::SampledImage
+                                  ? vk::DescriptorType::eSampledImage
+                                  : descriptor.kind == ShaderV2::DescriptorKind::StorageImage
+                                        ? vk::DescriptorType::eStorageImage
+                                        : vk::DescriptorType::eStorageBuffer,
+                    .descriptorCount = 1,
+                    .stageFlags = SwStageBits[u32(stage->sw_stage)],
+                });
+            }
             continue;
         }
         const auto stage_bit = SwStageBits[u32(stage->sw_stage)];
@@ -385,10 +414,17 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors_)
     : Pipeline{instance, scheduler, desc_heap, profile, false}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
+    v2_stages = key.v2_stages;
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+        if (v2_descriptors_[stage] != nullptr) {
+            v2_descriptors[stage] = *v2_descriptors_[stage];
+        }
+    }
     std::ranges::copy(infos, stages.begin());
     const auto debug_name = GetDebugString();
     CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name);
@@ -468,13 +504,34 @@ GraphicsPipeline::GraphicsPipeline(
     };
 
     // Stages: the translated ones, or generated ones where the primitive needs them.
+    // BB_SHADER_V2=on: a v2 fragment module leaves the colour-export state (swizzle and format
+    // per MRT) to 56 specialization constants, supplied from the pipeline key so a preloaded
+    // pipeline gets the values of the draw that first built it.
+    const bool v2_fragment = (key.v2_stages & (1u << u32(Shader::SwStage::Fragment))) != 0;
+    std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
+    std::array<vk::SpecializationMapEntry, Shader::AbiV2::SpecConstantCount> spec_entries{};
+    vk::SpecializationInfo fragment_spec{};
+    if (v2_fragment && infos[u32(Shader::SwStage::Fragment)] &&
+        infos[u32(Shader::SwStage::Fragment)]->mrt_mask != 0) {
+        Shader::AbiV2::FillColorConstants(spec_values, key.color_buffers);
+        for (u32 id = 0; id < Shader::AbiV2::SpecConstantCount; ++id) {
+            spec_entries[id] =
+                vk::SpecializationMapEntry{id, id * u32(sizeof(u32)), u32(sizeof(u32))};
+        }
+        fragment_spec =
+            vk::SpecializationInfo{Shader::AbiV2::SpecConstantCount, spec_entries.data(),
+                                   Shader::AbiV2::SpecConstantCount * sizeof(u32),
+                                   spec_values.data()};
+    }
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages> shaders;
-    const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module) {
+    const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module,
+                               const vk::SpecializationInfo* specialization = nullptr) {
         shaders.push_back({
             .pNext = instance.IsSubgroupSize64Supported() ? &Wave64 : nullptr,
             .stage = stage,
             .module = module,
             .pName = "main",
+            .pSpecializationInfo = specialization,
         });
     };
     const auto translated = [&](Shader::SwStage stage) -> vk::ShaderModule {
@@ -505,7 +562,8 @@ GraphicsPipeline::GraphicsPipeline(
         add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, CompileSPV(sdata.tes, device));
     }
     if (const auto module = translated(Shader::SwStage::Fragment)) {
-        add_stage(vk::ShaderStageFlagBits::eFragment, module);
+        add_stage(vk::ShaderStageFlagBits::eFragment, module,
+                  v2_fragment ? &fragment_spec : nullptr);
     } else if (preloading ? !sdata.fragment.empty() : fs_info.clip_distance_emulation) {
         if (!preloading) {
             const auto& vs = runtime_infos[u32(Shader::SwStage::Vertex)].hw.vs;

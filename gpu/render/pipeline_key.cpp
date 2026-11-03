@@ -479,6 +479,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             key.num_samples = key.depth_samples;
         }
     }
+    // BB_SHADER_V2=on: the pair gate runs after the fixed-function key is complete, so the
+    // modules it swaps in are compiled for this draw's state.
+    TryV2Stages(sel);
     return true;
 }
 
@@ -486,6 +489,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     bool not_a_program = false;
     const auto& regs = *sel.regs;
     auto& key = sel.graphics_key;
+    key.v2_stages = 0;
     sel.fetch_shader = std::nullopt;
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);

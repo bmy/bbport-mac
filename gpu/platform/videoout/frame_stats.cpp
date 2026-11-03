@@ -429,26 +429,34 @@ void PrintFrameLine(double window, u32 frames, double worst_ms) {
     const u64 faults = BbStats::tracker_faults.exchange(0);
     // GPU command thread CPU time per draw: comparable between builds even when the scene
     // (and so the frame rate) differs a little.
-    static u64 window_draws = 0, window_gpu_us = 0;
+    static u64 window_draws = 0, window_gpu_us = 0, window_v2_draws = 0;
     const u64 all_draws = BbStats::draws.load();
+    const u64 all_v2_draws = BbStats::v2_draws.load(std::memory_order_relaxed);
     const u64 gpu_us = BbStats::gpu_user_us.load() + BbStats::gpu_sys_us.load();
     const double us_per_draw = all_draws > window_draws
                                    ? double(gpu_us - window_gpu_us) / (all_draws - window_draws)
                                    : 0.0;
     const double draws_per_frame = frames ? double(all_draws - window_draws) / frames : 0.0;
+    const u64 window_draw_delta = all_draws - window_draws;
+    const double v2_draws_per_frame =
+        frames ? double(all_v2_draws - window_v2_draws) / frames : 0.0;
+    const double v2_share =
+        window_draw_delta ? 100.0 * double(all_v2_draws - window_v2_draws) / window_draw_delta
+                          : 0.0;
     window_draws = all_draws;
+    window_v2_draws = all_v2_draws;
     window_gpu_us = gpu_us;
     std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
                 "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
                 "%.0f write faults/s, %lld hot pages; GPU thread %.2f us/draw, "
-                "%.0f draws/frame, idle %.1f%%; blocked: recorder %.1f%%, host copies "
+                "%.0f draws/frame (%.0f v2, %.0f%%), idle %.1f%%; blocked: recorder %.1f%%, host copies "
                 "%.1f%% (%.0f/frame, %.0f/frame not needed), copy threads %.1f%%, GPU ticks %.1f%%, "
                 "presenter frames %.1f%%, frames ahead %.1f%%, present calls %.1f%%; "
                 "reduced-size draws %.0f/frame of %.0f in the scene\n",
                 frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
                 compile_ns / 1e6, static_cast<unsigned long long>(direct),
                 faults / window, static_cast<long long>(BbStats::hot_pages.load()),
-                us_per_draw, draws_per_frame,
+                us_per_draw, draws_per_frame, v2_draws_per_frame, v2_share,
                 BbStats::gpu_idle_ns.exchange(0) / (window * 1e7),
                 BbStats::sync_recording_ns.exchange(0) / (window * 1e7),
                 BbStats::host_copies_wait_ns.exchange(0) / (window * 1e7),

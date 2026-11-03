@@ -94,6 +94,11 @@ void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::Serializa
 
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
                   const GraphicsPipeline::SerializationSupport& sdata) {
+    // BB_SHADER_V2=on: v2 modules live in memory only (their stage hashes name no stored
+    // shader), so their pipelines are rebuilt each start rather than cached on disk.
+    if (key.v2_stages != 0) {
+        return;
+    }
     SavePipeline(key, sdata, 0, fmt::format("g_{:#018x}", hash));
 }
 
@@ -333,6 +338,11 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
     sel.modules.fill(nullptr);
     sel.fetch_shader.reset();
     sel.graphics_key.Deserialize(ar);
+    // BB_SHADER_V2: a v2 pipeline is built in memory each start; an entry carrying v2 stage
+    // hashes names no stored shader and must not load.
+    if (sel.graphics_key.v2_stages != 0) {
+        return false;
+    }
     GraphicsPipeline::SerializationSupport sdata{};
     sdata.Deserialize(ar);
 

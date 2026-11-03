@@ -9,6 +9,8 @@
 #include <string>
 #include <filesystem>
 #include "render/raster_internal.h"
+#include "render/shader_v2.h"
+#include "render/shader_v2_verify.h"
 #include <vk_mem_alloc.h>
 
 namespace Vulkan {
@@ -22,6 +24,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+    // BB_SHADER_V2=verify: the scratch targets and the per-program comparison (raster_verify.cpp).
+    if (ShaderV2::Verify()) {
+        v2_verify = std::make_unique<ShaderV2::Verifier>(instance, scheduler);
+        std::printf("V2 verify: BB_SHADER_V2=verify, every v2 draw is drawn again by the old "
+                    "pipeline and compared on the host\n");
+    }
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
     // A program (or fetch shader) that does not look like one yet: the game may have copied it
@@ -156,6 +164,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     }
     if (!pipeline) {
         return;
+    }
+    if (pipeline->V2Stages() != 0) {
+        BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
     if (pipelined && FilterDrawPasses()) {
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
@@ -710,15 +721,26 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         traced_inputs_frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
     }
-    BeginDraw(pipeline, state, is_indexed,
-              regs.num_indices > 6 || regs.num_instances.NumInstances() > 1);
-
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
+    const u32 num_indices = regs.num_indices;
+    const u32 num_instances = regs.num_instances.NumInstances();
+    const u32 first_vertex = vertex_offset;
+    const u32 first_instance = instance_offset;
+    VerifyDraw verify{};
+    const bool verify_draw = ShaderV2::Verify() && pipeline->V2Stages() != 0;
+    if (verify_draw) {
+        verify.num_indices = num_indices;
+        verify.num_instances = num_instances;
+        verify.first_vertex = first_vertex;
+        verify.first_instance = first_instance;
+    }
+    BeginDraw(pipeline, state, is_indexed,
+              regs.num_indices > 6 || regs.num_instances.NumInstances() > 1,
+              verify_draw ? &verify : nullptr);
 
     const vk::Pipeline handle = pipeline->Handle();
-    const u32 num_indices = regs.num_indices;
     // BB_TRACE_PIPELINE=vs hash (diagnostics, the flicker): its pipeline handle and push data,
     // printed when they differ from its previous draw.
     if (static const u64 traced_pipeline = [] {
@@ -742,9 +764,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             last_push = push;
         }
     }
-    const u32 num_instances = regs.num_instances.NumInstances();
-    const u32 first_vertex = vertex_offset;
-    const u32 first_instance = instance_offset;
     const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     Breadcrumbs::Crumb crumb{
         .kind = is_indexed ? Breadcrumbs::Kind::DrawIndexed : Breadcrumbs::Kind::Draw,
@@ -879,7 +898,13 @@ void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
 }
 
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
-                           bool is_indexed, bool jitter_eligible) {
+                           bool is_indexed, bool jitter_eligible, const VerifyDraw* verify) {
+    // BB_SHADER_V2=verify: the same draw with the old modules and with the v2 pair into scratch
+    // targets, compared after a finish. Before this draw's own state is recorded: the finish
+    // starts a new command buffer, so the vertex binds and the pass are recorded again below.
+    if (verify != nullptr) {
+        VerifyV2Draw(pipeline, state, is_indexed, *verify);
+    }
     // The upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
     draw_jitter = {};
     if (jitter_eligible && upscaler->Enabled() && db_desc.first &&
@@ -1030,6 +1055,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
     if (!pipeline) {
         return;
+    }
+    if (pipeline->V2Stages() != 0) {
+        BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
     const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count};
     if (pipelined) {

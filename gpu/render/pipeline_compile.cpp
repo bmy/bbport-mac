@@ -56,6 +56,7 @@ extern char** environ;
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
 #include "render/shader_capture.h"
+#include "render/shader_v2.h"
 #include "render/shader_v2_shadow.h"
 #include "render/vk_draw_prep.h"
 #include "shader/backend/spirv/emit_spirv.h"
@@ -260,7 +261,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     slot = std::make_unique<GraphicsPipeline>(instance, scheduler, desc_heap, profile,
                                               sel.graphics_key, *pipeline_cache, sel.infos,
                                               sel.runtime_infos, sel.fetch_shader, sel.modules,
-                                              sdata, false);
+                                              sdata, false, sel.v2_descriptors);
     // Only a pipeline the driver made goes into the persistent cache: preloading a rejected key
     // would reject it again and discard the whole shader cache (332a775, e8e14a3).
     if (slot && slot->Handle()) {
@@ -325,12 +326,13 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
     g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     Compiler().Submit([this, job, key = selection.graphics_key, infos = selection.infos,
                       runtime_infos = selection.runtime_infos, fetch = selection.fetch_shader,
-                      modules = selection.modules]() mutable {
+                      modules = selection.modules,
+                      v2_descriptors = selection.v2_descriptors]() mutable {
         const auto start = std::chrono::steady_clock::now();
         GraphicsPipeline::SerializationSupport sdata{};
         auto pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
-            fetch, modules, sdata, false);
+            fetch, modules, sdata, false, v2_descriptors);
         BbCompileLog::Record(BbCompileLog::Kind::Background, std::hash<GraphicsPipelineKey>{}(key),
                              start);
         std::scoped_lock lk{job->mutex};
@@ -426,6 +428,130 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         PipelineStore::SaveCompute(compute_key, sdata);
     }
     return it->second.get();
+}
+
+void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u32> code) {
+    if (!ShaderV2::Enabled() || code.empty()) {
+        return;
+    }
+    // Only the plain vertex and fragment stages of a Vs draw: the same hardware stages serve as
+    // the copy shader or a tessellation program in the other configurations.
+    if (info.sw_stage != Shader::SwStage::Vertex && info.sw_stage != Shader::SwStage::Fragment) {
+        return;
+    }
+    const u64 key = HashCombine(info.pgm_hash, u64(info.hw_stage));
+    if (!v2_checked.insert(key).second) {
+        return;
+    }
+    auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
+                                        instance.IsSubgroupSize64Supported()
+                                            ? 64
+                                            : instance.SubgroupSize());
+    if (!generated.ok) {
+        // Why an allowlist run took no program: one line per (program, stage), bounded.
+        static std::mutex reason_mutex;
+        static std::unordered_set<u64> logged;
+        std::scoped_lock lock{reason_mutex};
+        if (logged.size() < 64 && logged.insert(key).second) {
+            std::printf("V2 off: program %016llx stage %u: %s\n",
+                        static_cast<unsigned long long>(info.pgm_hash),
+                        static_cast<unsigned>(info.hw_stage), generated.reason.c_str());
+        }
+        return; // ShaderV2 counted the refusal
+    }
+    const vk::Device device = instance.GetDevice();
+    const vk::ShaderModule module = CompileSPV(generated.spirv, device);
+    SetObjectName(device, module,
+                  fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
+    v2_modules.emplace(key, V2ProgramModule{module, std::move(generated.descriptors)});
+}
+
+const V2ProgramModule* PipelineCache::FindV2Module(u64 pgm_hash,
+                                                   Shader::HwStage hw_stage) const {
+    const auto it = v2_modules.find(HashCombine(pgm_hash, u64(hw_stage)));
+    return it != v2_modules.end() ? &it->second : nullptr;
+}
+
+void PipelineCache::TryV2Stages(PipelineSelection& selection) {
+    auto& key = selection.graphics_key;
+    key.v2_stages = 0;
+    selection.v2_descriptors.fill(nullptr);
+    if (!ShaderV2::Enabled() || ShaderV2::OldSelectionForced() || !selection.regs) {
+        return;
+    }
+    const auto& regs = *selection.regs;
+    if (regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs) {
+        return; // only a plain VS+PS draw; the other stages stay on the old path
+    }
+    const auto* vs = selection.infos[u32(Shader::SwStage::Vertex)];
+    const auto* fs = selection.infos[u32(Shader::SwStage::Fragment)];
+    if (vs == nullptr || fs == nullptr) {
+        ShaderV2::NotePair(false, "missing_stage");
+        return;
+    }
+    CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code);
+    CompileV2Module(*fs, Gcn::GetParams(regs.ps_program).code);
+    const auto* vs_module = FindV2Module(vs->pgm_hash, Shader::HwStage::Vertex);
+    const auto* fs_module = FindV2Module(fs->pgm_hash, Shader::HwStage::Fragment);
+    if (vs_module == nullptr && fs_module == nullptr) {
+        ShaderV2::NotePair(false, "not_generated");
+        return;
+    }
+    // Mixed pairs: the stage the translator refuses keeps the old module. The other stage's v2
+    // module is bound alone; the interfaces must still agree (PairCompatible).
+    if (vs_module == nullptr && selection.modules[u32(Shader::SwStage::Vertex)] == nullptr) {
+        ShaderV2::NotePair(false, "missing_vertex_module");
+        return;
+    }
+    if (fs_module == nullptr && selection.modules[u32(Shader::SwStage::Fragment)] == nullptr) {
+        ShaderV2::NotePair(false, "missing_fragment_module");
+        return;
+    }
+    u32 stages = 0;
+    if (vs_module != nullptr) {
+        stages |= 1u << u32(Shader::SwStage::Vertex);
+    }
+    if (fs_module != nullptr) {
+        stages |= 1u << u32(Shader::SwStage::Fragment);
+    }
+    std::string reason;
+    if (!ShaderV2::PairCompatible(*vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], *fs,
+                                  selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile,
+                                  stages, reason)) {
+        ShaderV2::NotePair(false, std::move(reason));
+        return;
+    }
+    if (vs_module != nullptr) {
+        selection.modules[u32(Shader::SwStage::Vertex)] = vs_module->module;
+        key.stage_hashes[u32(Shader::SwStage::Vertex)] =
+            ShaderV2::StageHash(vs->pgm_hash, u32(Shader::SwStage::Vertex));
+    }
+    if (fs_module != nullptr) {
+        selection.modules[u32(Shader::SwStage::Fragment)] = fs_module->module;
+        key.stage_hashes[u32(Shader::SwStage::Fragment)] =
+            ShaderV2::StageHash(fs->pgm_hash, u32(Shader::SwStage::Fragment));
+    }
+    key.v2_stages = stages;
+    selection.v2_descriptors[u32(Shader::SwStage::Vertex)] =
+        vs_module != nullptr ? &vs_module->descriptors : nullptr;
+    selection.v2_descriptors[u32(Shader::SwStage::Fragment)] =
+        fs_module != nullptr ? &fs_module->descriptors : nullptr;
+    ShaderV2::NotePair(true, {});
+    // Which pair first drew on v2: the allowlist of a limited run comes from these lines.
+    static std::mutex log_mutex;
+    static std::unordered_set<u64> logged;
+    static std::atomic<u32> log_count{0};
+    const u64 pair = HashCombine(vs->pgm_hash, fs->pgm_hash);
+    std::scoped_lock lock{log_mutex};
+    if (logged.insert(pair).second && log_count.fetch_add(1) < 32) {
+        std::printf("V2 on: pair vs %016llx%s ps %016llx%s bound (descriptors vs %zu ps %zu)\n",
+                    static_cast<unsigned long long>(vs->pgm_hash),
+                    vs_module != nullptr ? " v2" : " old",
+                    static_cast<unsigned long long>(fs->pgm_hash),
+                    fs_module != nullptr ? " v2" : " old",
+                    vs_module != nullptr ? vs_module->descriptors.size() : 0,
+                    fs_module != nullptr ? fs_module->descriptors.size() : 0);
+    }
 }
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,

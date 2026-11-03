@@ -6,8 +6,8 @@
 // shader, and compute with LDS, a workgroup barrier, buffer/LDS atomics and GDS append/consume;
 // anything outside the subset is refused with a reason rather than lowered to a module that does
 // not mean what the GCN program means. The geometry program is covered through the ES/GS
-// rings; the hull and domain programs themselves are still refused (`stage`); they are the next
-// slices.
+// rings; the hull and domain programs are lowered from the draw state their callers pass in
+// (GeometryInfo, TessellationInfo).
 #pragma once
 
 #include <array>
@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "common/types.h"
+#include "gcn/regs_geometry.h"
+#include "shader/frontend/tessellation.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/decode/mimg_modifiers.h"
@@ -45,11 +47,14 @@ enum class Stage : u8 {
     /// writes, S_SENDMSG's emit/cut become OpEmitVertex/OpEndPrimitive, and its GS-VS ring
     /// stores become the outputs at the map the copy shader defines (`GeometryInfo`).
     Geometry,
-    /// GCN hull shader (Vulkan tessellation control). Refused: needs the patch arrays, the
-    /// tessellation-factor buffer and S_BARRIER; see docs/TRANSLATOR_SPIRV.ru.md.
+    /// GCN hull shader (Vulkan tessellation control). The patch passes through LDS: input
+    /// control points are the arrayed input patch, LDS stores become the invocation's output
+    /// control point or a per-patch attribute, tessellation-factor stores become the
+    /// gl_TessLevel* patch outputs, and the packed patch/invocation V1 field becomes
+    /// gl_InvocationID (zero in a passthrough shader). S_BARRIER is the TCS barrier.
     Hull,
-    /// GCN domain shader (Vulkan tessellation evaluation). Refused: needs the hull shader's
-    /// patch output, which the transform above does not produce.
+    /// GCN domain shader (Vulkan tessellation evaluation): its V0/V1 are gl_TessCoord, V2 the
+    /// per-group patch id (0), V3 gl_PrimitiveID, and its LDS reads the hull shader's patch.
     Domain,
 };
 
@@ -60,6 +65,13 @@ enum class Stage : u8 {
 /// local shader's patch-relative LDS stores become the attributes the hull shader reads.
 [[nodiscard]] constexpr bool IsVertexClass(Stage stage) noexcept {
     return stage == Stage::Vertex || stage == Stage::Export || stage == Stage::Local;
+}
+
+/// The stages that end a vertex-class program and write gl_Position plus the parameter
+/// locations with EXP: the vertex-class ones and the domain stage (the old backend's
+/// TessellationEval output block is the same `DefineVertexBlock`).
+[[nodiscard]] constexpr bool IsVertexOutput(Stage stage) noexcept {
+    return IsVertexClass(stage) || stage == Stage::Domain;
 }
 
 /// The COMPUTE_* register state a dispatch runs a compute program with. The SPIR-V module
@@ -115,6 +127,44 @@ struct GeometryInfo {
     u32 dwords_per_vertex = 16; ///< VGT_GS_VERT_ITEMSIZE: the ring output size
     u32 invocations = 1;        ///< VGT_GS_INSTANCE_CNT
     std::span<const GeometryOutput> outputs; ///< ring offset -> output component
+};
+
+/// The tessellation pipeline's draw state: the driver's tessellation-constants buffer (the same
+/// nine dwords the old frontend reads from guest memory, frontend/tessellation.h), the domain
+/// topology and the control-point counts. The strides decide how an LDS address decomposes into
+/// a control point, an attribute and a component; the topology and the two counts are Vulkan
+/// execution modes (module content), so all of it belongs to the module key.
+///
+/// LDS layout the driver uses (from the old frontend's hull transform):
+///   input control points of every patch | output control points | per-patch attributes
+/// The output region starts at `hs_output_base` (0 when the hull shader is a passthrough and the
+/// output overlaps the input), and the per-patch region at `patch_const_base`
+/// (= hs_output_base + patch_output_size for one patch in the group). Every patch is `ls_stride`
+/// bytes per input control point and `hs_cp_stride` per output one; a 16-byte attribute is one
+/// location.
+///
+/// The translator cannot read this buffer itself: it is guest memory the driver fills per draw,
+/// and the old runtime reads it through the user-data V# while translating. A caller that
+/// builds a Hull/Domain module must therefore pass the same values it will bind; without them
+/// the program is refused (`tess_state`) rather than built with guessed strides.
+struct TessellationInfo {
+    Shader::TessellationDataConstantBuffer constants{};
+    ::Gcn::TessellationType primitive = ::Gcn::TessellationType::Triangle;
+    ::Gcn::TessellationPartitioning partitioning = ::Gcn::TessellationPartitioning::Integer;
+    ::Gcn::TessellationTopology topology = ::Gcn::TessellationTopology::TriangleCcw;
+    u32 input_control_points = 3;  ///< patch size (LS output / gl_in array)
+    u32 output_control_points = 3; ///< TCS OutputVertices; 1 means a passthrough hull shader
+    /// Physical SGPR index the draw leaves VGT_TF_MEMORY_BASE in, i.e. the register whose entry
+    /// value a hull shader's factor-buffer stores use as their scalar offset. The old frontend
+    /// marks that register Attribute::TessFactorsBufferBase in the prologue
+    /// (frontend/translate/translate.cpp) and lowers every store that reads it to a
+    /// gl_TessLevel* output; v2 has no attributes, so the caller names the register instead and
+    /// the translator matches the store's SOFFSET value against it. The caller derives the index
+    /// from SPI_SHADER_PGM_RSRC2.USER_SGPR and the user-data slot of VGT_TF_MEMORY_BASE; it is
+    /// program state, not a guessed constant, because the same shader may be dispatched with
+    /// different user-data layouts (the corpus has stores at s8 and s16). Ir::NoValue means
+    /// "not a factor buffer": a hull buffer store is then a guest-memory write.
+    u32 factor_buffer_sgpr = Ir::NoValue;
 };
 
 /// One bit of the decoded MIMG modifier set. The enum values are bit indices; using them as
@@ -217,8 +267,29 @@ VertexExportMapFromControl(const Gcn::VsOutputControl& control) noexcept;
 /// (V1 in the GCN local prologue); that offset is the location. A store whose address still
 /// depends on a vertex attribute is refused. The consuming geometry or hull stage declares its
 /// inputs at those locations; this is the v2 interface, not the old backend's LS output array.
-/// Stage::Hull and Stage::Domain still refuse with reason `stage`: they need the patch arrays
-/// and tessellation factors (docs/TRANSLATOR_SPIRV.ru.md, "Следующие шаги").
+/// Stage::Domain builds the tessellation-evaluation module of an LS+HS+DS pipeline: V0/V1 are
+/// the tessellation coordinates (`gl_TessCoord.xy`, the old frontend's TessellationEvaluationPoint
+/// U/V), V2 is the patch id within the group, which the old frontend pins to 0 because Vulkan
+/// evaluates one patch per invocation, and V3 is `gl_PrimitiveID`. LDS reads become the input
+/// patch (the hull shader's output control points) or per-patch attributes. The address is
+/// evaluated with the tessellation-constants reads folded to `TessellationInfo::constants`, the
+/// patch id replaced by 0 and the region bases removed; a control-point read then indexes the
+/// arrayed input patch, a per-patch read must fold to a constant attribute. EXP writes
+/// gl_Position and the parameter locations as in a vertex program.
+///
+/// Stage::Hull builds the control-point pass of an LS+HS+DS pipeline. V0 is gl_PrimitiveID,
+/// V1 the packed patch id (0) and invocation id (gl_InvocationID << 8; zero for a passthrough
+/// shader), and the LDS accesses are classified by the region-base constants they reach: input
+/// control points (the arrayed input patch), output control points (the invocation's own output,
+/// or a read of the patch) and per-patch attributes (Patch storage). The tessellation-constants
+/// reads fold to `TessellationInfo::constants`; the region bases (HsNumPatch, HsOutputBase,
+/// PatchConstBase) fold to zero, as the old frontend replaces them, so an address is already
+/// relative to its region. A buffer store is the tessellation-factor buffer when its scalar
+/// offset reads `factor_buffer_sgpr` (the draw's VGT_TF_MEMORY_BASE); the rest of the address is
+/// the factor index (outer 0..3, then inner 0..1). A passthrough hull shader
+/// (output_control_points 1) writes no control points, so the module copies the input patch to
+/// the output array and runs OutputVertices = input_control_points. Dynamic factor addresses and
+/// dynamic per-patch offsets are refused rather than written to a guessed location.
 [[nodiscard]] bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
                             const Cfg::Dominators& dominators, const Cfg::Tree& tree,
                             const Plan::Plan& plan, Stage stage, std::vector<u32>& out,
@@ -226,6 +297,8 @@ VertexExportMapFromControl(const Gcn::VsOutputControl& control) noexcept;
                             const VertexExportMap* exports = nullptr,
                             u32 subgroup_size = 0, const ComputeInfo* compute = nullptr,
                             const GeometryInfo* geometry = nullptr,
-                            u32 user_data_binding = 65535);
+                            const TessellationInfo* tess = nullptr,
+                            u32 user_data_binding = 65535,
+                            u32 resource_binding_base = 0);
 
 } // namespace GcnV2::Spirv

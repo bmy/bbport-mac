@@ -159,6 +159,19 @@ Sirit::Id Builder::ConstU64(u64 value) {
     return ConstInt(T(Basic::U64), value);
 }
 
+Sirit::Id Builder::SpecConstantU32(u32 spec_id) {
+    if (const auto it = spec_constants_.find(spec_id); it != spec_constants_.end()) {
+        return it->second;
+    }
+    // The default is the id: Sirit merges identical OpSpecConstant words, and two ids must stay
+    // two declarations. The pipeline overrides every value from the draw's color state.
+    const Sirit::Id id{module_.SpecConstant(T(Basic::U32), spec_id)};
+    module_.Decorate(id, spv::Decoration::SpecId, spec_id);
+    spec_constants_.emplace(spec_id, id);
+    spv_types_[id.value] = T(Basic::U32);
+    return id;
+}
+
 Sirit::Id Builder::ConstBool(bool value) {
     return ConstInt(T(Basic::Bool), value ? 1 : 0);
 }
@@ -388,6 +401,59 @@ void Builder::MaterializeEntry(u32 id) {
                               ? ComputeBuiltin(spv::BuiltIn::LocalInvocationId, var.index)
                               : Undef(type),
                      type);
+            return;
+        }
+        if (stage_ == Stage::Hull) {
+            // The old frontend's hull prologue (translate.cpp, TessellationControl): V0 is the
+            // primitive id; V1 packs the patch id within the group (0, one patch per Vulkan
+            // invocation) in bits 0-7 and the output control point id in bits 8-12. The
+            // passthrough shader runs as a single invocation, which the old frontend pins to 0.
+            Sirit::Id value{};
+            switch (var.index) {
+            case 0:
+                value = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
+                break;
+            case 1:
+                value = TessPassthrough()
+                            ? ConstU32(0)
+                            : module_.OpShiftLeftLogical(
+                                  T(Basic::U32),
+                                  module_.OpLoad(T(Basic::U32), TessInvocationIdVar()),
+                                  ConstU32(8));
+                break;
+            default:
+                value = Undef(type);
+                break;
+            }
+            SetValue(id, value, type);
+            return;
+        }
+        if (stage_ == Stage::Domain) {
+            // The old frontend's tessellation-evaluation prologue: V0/V1 are the tessellation
+            // coordinates, V2 the patch id within the group (0 here, one patch per Vulkan
+            // invocation) and V3 the primitive id (translate.cpp, TessellationEval).
+            Sirit::Id value{};
+            switch (var.index) {
+            case 0:
+            case 1: {
+                const Sirit::Id pointer = module_.OpAccessChain(
+                    Ptr(spv::StorageClass::Input, T(Basic::F32)), TessCoordVar(),
+                    ConstU32(var.index));
+                value = module_.OpBitcast(T(Basic::U32),
+                                          module_.OpLoad(T(Basic::F32), pointer));
+                break;
+            }
+            case 2:
+                value = ConstU32(0);
+                break;
+            case 3:
+                value = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
+                break;
+            default:
+                value = Undef(type);
+                break;
+            }
+            SetValue(id, value, type);
             return;
         }
         if (!IsVertexClass(stage_)) {

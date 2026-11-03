@@ -186,6 +186,11 @@ PipelineCache::~PipelineCache() {
 }
 
 bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
+    // BB_SHADER_V2=on: the pair gate and the v2 modules live on the GPU thread; a prepared draw
+    // would bind the old ones. The regular selection runs instead.
+    if (ShaderV2::Enabled()) {
+        return false;
+    }
     // Tessellation stages read constant buffers from memory at selection time: not prepared.
     if (worker_sel.regs->stage_enable.hs_en) {
         return false;

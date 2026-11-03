@@ -4,6 +4,7 @@
 // (dirty registers, user data, constants) and stage B (draw recording thread) records it.
 
 #include "render/raster_internal.h"
+#include "render/shader_v2.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan {
@@ -67,7 +68,10 @@ bool Rasterizer::DrawPipeWanted() {
 }
 
 bool Rasterizer::UseDrawPipe() const {
-    return draw_pipe && !host_markers_enabled && !BbToggle::Disabled(BbToggle::DrawPipeline);
+    // BB_SHADER_V2=verify finishes the GPU per verified draw: the recording thread would make the
+    // registers and the scratch targets change under it, so the draw is recorded here.
+    return draw_pipe && !ShaderV2::Verify() && !host_markers_enabled &&
+           !BbToggle::Disabled(BbToggle::DrawPipeline);
 }
 
 bool Rasterizer::OnStageA() const {

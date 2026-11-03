@@ -48,7 +48,9 @@ public:
     Builder(const Ir::Program& program, const Cfg::Program& cfg,
             const Cfg::Dominators& dominators, const Cfg::Tree& tree, const Plan::Plan& plan,
             Stage stage, const VertexExportMap* exports, u32 subgroup_size,
-            const ComputeInfo* compute, const GeometryInfo* geometry, u32 user_data_binding);
+            const ComputeInfo* compute, const GeometryInfo* geometry,
+            const TessellationInfo* tess, u32 user_data_binding,
+            u32 resource_binding_base);
 
     [[nodiscard]] bool Run(std::vector<u32>& out, Error* error);
 
@@ -65,6 +67,7 @@ private:
     Sirit::Id ConstInt(Sirit::Id type, u64 bits);
     Sirit::Id ConstU32(u32 value);
     Sirit::Id ConstU64(u64 value);
+    Sirit::Id SpecConstantU32(u32 spec_id);
     Sirit::Id ConstBool(bool value);
     Sirit::Id ConstF32(float value);
     Sirit::Id As(Sirit::Id value, Sirit::Id type);
@@ -165,6 +168,43 @@ private:
     [[nodiscard]] bool EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitSwizzle(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitBarrier();
+    [[nodiscard]] bool EmitTessShared(const Ir::Inst& inst, const Ir::MemInfo& mem);
+    [[nodiscard]] bool EmitHullFactorStore(const Ir::Inst& inst, const Ir::MemInfo& mem);
+
+    // ---------------------------------------------------------------------------------------
+    // Tessellation: the constants-folding address evaluator and the patch interface.
+    // ---------------------------------------------------------------------------------------
+    [[nodiscard]] bool TessPassthrough() const;
+    [[nodiscard]] u32 TessPatchSize() const;
+    [[nodiscard]] u32 TessNumAttributes() const;
+    [[nodiscard]] u32 TessInputAttributes() const;
+    /// Which LDS region an address reaches, as the old frontend's RegionBaseWalker decides it by
+    /// the region-base constants (HsNumPatch/HsOutputBase weight one, PatchConstBase two).
+    enum class TessRegion : u8 { Input, Output, Patch };
+    [[nodiscard]] TessRegion TessRegionOf(const Ir::Inst& inst, const Ir::MemInfo& mem);
+    [[nodiscard]] bool TessFindConstants(u32 value);
+    [[nodiscard]] bool TessConstantDword(u32 index, u32& bits) const;
+    [[nodiscard]] bool TessFold(u32 value, u32& bits, u32 depth = 0) const;
+    [[nodiscard]] bool TessFoldAddress(u32 value, u32& bits);
+    /// Whether an address value is the entry SGPR the draw put VGT_TF_MEMORY_BASE in.
+    [[nodiscard]] bool TessFactorBuffer(u32 value) const;
+    Sirit::Id TessAddressValue(u32 value);
+    [[nodiscard]] bool TessAddress(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                   Sirit::Id& value, bool& constant, u32& bits);
+    [[nodiscard]] bool TessAccessConstant(u32 offset, TessRegion region, bool store,
+                                          Sirit::Id value, Sirit::Id& loaded);
+    [[nodiscard]] bool TessAccessDynamic(Sirit::Id address, TessRegion region, bool store,
+                                         Sirit::Id value, Sirit::Id& loaded);
+    [[nodiscard]] bool TessWriteFactor(u32 index, Sirit::Id value);
+    [[nodiscard]] bool EmitHullCopy();
+    Sirit::Id TessInputVar();
+    Sirit::Id TessOutputVar();
+    Sirit::Id TessPatchVar(u32 attribute, bool output);
+    Sirit::Id TessCoordVar();
+    Sirit::Id TessPrimitiveIdVar();
+    Sirit::Id TessInvocationIdVar();
+    Sirit::Id TessLevelOuterVar();
+    Sirit::Id TessLevelInnerVar();
 
     Sirit::Id BufferAddress(const Ir::Inst& inst, const Ir::MemInfo& mem);
     Sirit::Id BufferStride(u32 slot);
@@ -214,8 +254,15 @@ private:
     void WriteScalar(Sirit::Id var, Sirit::Id value);
     void WriteIntScalar(Sirit::Id var, Sirit::Id value);
     void WriteDistance(Sirit::Id var, u32 index, Sirit::Id value);
+    Sirit::Id SwizzledComponent(const std::array<Sirit::Id, 4>& components, u32 mrt, u32 dest);
+    Sirit::Id SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compressed);
     void AddInterface(Sirit::Id var);
     Sirit::Id SubgroupLane();
+    /// The wave's 64-lane mask as the two dwords of SPIR-V's 128-bit subgroup ballot
+    /// (OpGroupNonUniformBallot), i.e. EXEC/VCC. Shared by the ALU and the tessellation-address
+    /// paths: the hull prologue derives the exec pair from a ballot and the address turns it
+    /// back into a lane predicate.
+    Sirit::Id BallotMask(Sirit::Id predicate);
     Sirit::Id ComputeBuiltin(spv::BuiltIn builtin, u32 component);
 
     // ---------------------------------------------------------------------------------------
@@ -231,6 +278,7 @@ private:
     u32 subgroup_size_ = 0;
     const ComputeInfo* compute_ = nullptr;
     const GeometryInfo* geometry_ = nullptr;
+    const TessellationInfo* tess_ = nullptr;
 
     Sirit::Module module_;
 
@@ -238,6 +286,7 @@ private:
     std::unordered_map<u64, Sirit::Id> vector_types_; ///< key: component | count << 32
     std::unordered_map<u64, Sirit::Id> pointer_types_; ///< key: storage | type << 32
     std::map<std::pair<u32, u64>, Sirit::Id> constants_;
+    std::unordered_map<u32, Sirit::Id> spec_constants_;
     std::unordered_map<u32, Sirit::Id> undefs_;
     Sirit::Id glsl_ = {};
     Sirit::Id fn_type_ = {};
@@ -247,6 +296,7 @@ private:
     Sirit::Id scope_subgroup_ = {};
     Sirit::Id subgroup_lane_var_ = {};
     u32 user_data_binding_ = 65535;
+    u32 resource_binding_base_ = 0;
     Sirit::Id user_data_var_ = {};
     Sirit::Id user_data_struct_ = {};
     Sirit::Id buffer_struct_ = {};
@@ -317,6 +367,19 @@ private:
     std::unordered_map<u32, Sirit::Id> vertex_inputs_;
     std::unordered_map<u32, Sirit::Id> interp_inputs_;
     std::unordered_map<u32, Sirit::Id> geometry_inputs_; ///< geometry param location
+    std::unordered_map<u32, Sirit::Id> tess_patch_vars_; ///< key: attribute | output << 8
+    std::unordered_map<u32, Sirit::Id> tess_values_;     ///< folded LDS address expression
+    Sirit::Id tess_input_var_ = {};
+    Sirit::Id tess_output_var_ = {};
+    Sirit::Id tess_coord_var_ = {};
+    Sirit::Id tess_primitive_id_var_ = {};
+    Sirit::Id tess_invocation_id_var_ = {};
+    Sirit::Id tess_level_outer_var_ = {};
+    Sirit::Id tess_level_inner_var_ = {};
+    /// The plan slot of the descriptor the LDS addresses are built from (the driver's
+    /// tessellation constants), or NoSlot. Found on the first TessAddress call.
+    u32 tess_constants_slot_ = Plan::NoSlot;
+    bool tess_constants_found_ = false;
     Sirit::Id gl_per_vertex_ = {};
     Sirit::Id gl_in_var_ = {};
     std::unordered_map<u32, Sirit::Id> compute_inputs_; ///< key: builtin << 2 | component

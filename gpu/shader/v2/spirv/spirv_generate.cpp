@@ -9,6 +9,7 @@
 
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/spirv/spirv_builder.h"
+#include "shader/abi_v2/spec_constants.h"
 
 namespace GcnV2::Spirv {
 
@@ -69,10 +70,11 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  const Cfg::Dominators& dominators, const Cfg::Tree& tree,
                  const Plan::Plan& plan, Stage stage, const VertexExportMap* exports,
                  u32 subgroup_size, const ComputeInfo* compute, const GeometryInfo* geometry,
-                 u32 user_data_binding)
+                 const TessellationInfo* tess, u32 user_data_binding, u32 resource_binding_base)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
       stage_{stage}, exports_{exports}, subgroup_size_{subgroup_size}, compute_{compute},
-      geometry_{geometry}, user_data_binding_{user_data_binding},
+      geometry_{geometry}, tess_{tess}, user_data_binding_{user_data_binding},
+      resource_binding_base_{resource_binding_base},
       module_{0x00010300u},
       ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
       cfg_of_ir_(program.blocks.size(), Cfg::NoBlock), loops_(cfg.blocks.size()),
@@ -252,6 +254,14 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             }
             return true;
         }
+        if (stage_ == Stage::Hull || stage_ == Stage::Domain) {
+            // The tessellation stages carry the patch through LDS; the emitter maps the
+            // accesses onto the arrayed patch interface instead of Workgroup storage.
+            if (mem.size != 4 && mem.size != 8) {
+                return Fail("tess_size", MemName(program_, mem));
+            }
+            return true;
+        }
         // Vulkan limits Workgroup storage to compute/mesh/task shaders. A vertex or fragment
         // program has no legal LDS lowering: a Workgroup array would be rejected by spirv-val,
         // and Private storage would lose the cross-invocation sharing the hardware provides.
@@ -396,8 +406,38 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
 
 bool Builder::CheckSupported() {
     if (!IsVertexClass(stage_) && stage_ != Stage::Fragment && stage_ != Stage::Compute &&
-        stage_ != Stage::Geometry) {
+        stage_ != Stage::Geometry && stage_ != Stage::Hull && stage_ != Stage::Domain) {
         return Fail("stage", StageName(stage_));
+    }
+    if (stage_ == Stage::Hull || stage_ == Stage::Domain) {
+        // The patch layout, the topology and the control-point counts are module content, so a
+        // module without them cannot mean what the GCN program means.
+        if (tess_ == nullptr) {
+            return Fail("tess_state", "missing tessellation state");
+        }
+        const Shader::TessellationDataConstantBuffer& constants = tess_->constants;
+        if (tess_->input_control_points == 0 || tess_->input_control_points > 32 ||
+            tess_->output_control_points == 0 || tess_->output_control_points > 32) {
+            return Fail("tess_state", "control point count");
+        }
+        if (constants.hs_cp_stride == 0 || constants.hs_cp_stride % 16 != 0 ||
+            constants.hs_cp_stride / 16 > 32) {
+            return Fail("tess_state", "output stride " + std::to_string(constants.hs_cp_stride));
+        }
+        if (constants.ls_stride == 0 || constants.ls_stride % 16 != 0) {
+            return Fail("tess_state", "input stride " + std::to_string(constants.ls_stride));
+        }
+        if (constants.patch_const_size % 16 != 0) {
+            return Fail("tess_state", "patch constant size");
+        }
+        switch (tess_->primitive) {
+        case ::Gcn::TessellationType::Isoline:
+        case ::Gcn::TessellationType::Triangle:
+        case ::Gcn::TessellationType::Quad:
+            break;
+        default:
+            return Fail("tess_state", "primitive");
+        }
     }
     if (stage_ == Stage::Geometry) {
         if (geometry_ == nullptr) {
@@ -533,9 +573,10 @@ bool Builder::CheckSupported() {
                 continue;
             }
             if (inst.op == Ir::Op::Barrier) {
-                // S_BARRIER orders the workgroup's LDS accesses; a graphics program has no
-                // workgroup to order and the old backend lowered it only for compute too.
-                if (stage_ != Stage::Compute) {
+                // S_BARRIER orders the workgroup's LDS accesses. Only compute and the hull
+                // stage have a Vulkan workgroup; a domain or fragment barrier has no
+                // workgroup to order and is refused.
+                if (stage_ != Stage::Compute && stage_ != Stage::Hull) {
                     return Fail("barrier_stage", StageName(stage_));
                 }
                 continue;
@@ -579,7 +620,12 @@ bool Builder::EmitInst(const Ir::Block& block, const Ir::Inst& inst) {
         if (inst.imm >= program_.mem.size()) {
             return Fail("memory_payload", std::to_string(inst.imm));
         }
-        return EmitMemory(block, inst, program_.mem[inst.imm]);
+        const Ir::MemInfo& mem = program_.mem[inst.imm];
+        if ((stage_ == Stage::Hull || stage_ == Stage::Domain) &&
+            (mem.kind == Ir::MemKind::SharedLoad || mem.kind == Ir::MemKind::SharedStore)) {
+            return EmitTessShared(inst, mem);
+        }
+        return EmitMemory(block, inst, mem);
     }
     return EmitAlu(block, inst);
 }
@@ -599,6 +645,14 @@ bool Builder::EmitBlock(const Ir::Block& block) {
 bool Builder::Run(std::vector<u32>& out, Error* error) {
     module_.AddCapability(spv::Capability::Shader);
     module_.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+    if (stage_ == Stage::Fragment) {
+        // The export state (MRT format and component swizzle) is draw-time state, as in the old
+        // frontend's BB_SPEC_CONST path: one module per program, the pipeline supplies the values
+        // from its key. All ids are declared so the pipeline can pass one uniform block.
+        for (u32 id = 0; id < Shader::AbiV2::SpecConstantCount; ++id) {
+            SpecConstantU32(id);
+        }
+    }
     for (const Basic basic : {Basic::Bool, Basic::U16, Basic::I16, Basic::U32, Basic::I32,
                               Basic::U64, Basic::I64, Basic::F16, Basic::F32, Basic::F64}) {
         Undef(T(basic));
@@ -648,6 +702,13 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
             MaterializeEntry(id);
         }
     }
+    if (!EmitHullCopy()) {
+        if (error != nullptr) {
+            error->reason = reason_;
+            error->detail = detail_;
+        }
+        return false;
+    }
     if (program_.blocks.empty()) {
         module_.OpBranch(ExitLabel());
     } else {
@@ -683,11 +744,57 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         }
         return false;
     }
-    module_.AddEntryPoint(IsVertexClass(stage_)  ? spv::ExecutionModel::Vertex
-                          : stage_ == Stage::Geometry ? spv::ExecutionModel::Geometry
-                          : stage_ == Stage::Fragment ? spv::ExecutionModel::Fragment
-                                                      : spv::ExecutionModel::GLCompute,
-                          main_fn_, "main", std::span<const Sirit::Id>(interfaces_));
+    const spv::ExecutionModel model =
+        IsVertexClass(stage_)     ? spv::ExecutionModel::Vertex
+        : stage_ == Stage::Geometry ? spv::ExecutionModel::Geometry
+        : stage_ == Stage::Hull     ? spv::ExecutionModel::TessellationControl
+        : stage_ == Stage::Domain   ? spv::ExecutionModel::TessellationEvaluation
+        : stage_ == Stage::Fragment ? spv::ExecutionModel::Fragment
+                                    : spv::ExecutionModel::GLCompute;
+    module_.AddEntryPoint(model, main_fn_, "main", std::span<const Sirit::Id>(interfaces_));
+    if (stage_ == Stage::Hull) {
+        // The control-point pass runs once per output control point; the count is draw state
+        // (LS_HS_CONFIG), so it is part of the module and its key.
+        module_.AddCapability(spv::Capability::Tessellation);
+        module_.AddExecutionMode(main_fn_, spv::ExecutionMode::OutputVertices,
+                                 TessPatchSize());
+    }
+    if (stage_ == Stage::Domain) {
+        // The domain topology, the spacing and the winding are Vulkan execution modes, i.e.
+        // module content: VGT_TF_PARAM is draw state and must be in the pipeline key.
+        module_.AddCapability(spv::Capability::Tessellation);
+        switch (tess_->primitive) {
+        case ::Gcn::TessellationType::Isoline:
+            module_.AddExecutionMode(main_fn_, spv::ExecutionMode::Isolines);
+            break;
+        case ::Gcn::TessellationType::Triangle:
+            module_.AddExecutionMode(main_fn_, spv::ExecutionMode::Triangles);
+            break;
+        case ::Gcn::TessellationType::Quad:
+            module_.AddExecutionMode(main_fn_, spv::ExecutionMode::Quads);
+            break;
+        }
+        switch (tess_->partitioning) {
+        case ::Gcn::TessellationPartitioning::Integer:
+            module_.AddExecutionMode(main_fn_, spv::ExecutionMode::SpacingEqual);
+            break;
+        case ::Gcn::TessellationPartitioning::FracOdd:
+            module_.AddExecutionMode(main_fn_, spv::ExecutionMode::SpacingFractionalOdd);
+            break;
+        case ::Gcn::TessellationPartitioning::FracEven:
+            module_.AddExecutionMode(main_fn_, spv::ExecutionMode::SpacingFractionalEven);
+            break;
+        case ::Gcn::TessellationPartitioning::Pow2:
+            // Rounds factors to powers of two; Vulkan has no such spacing, integer spacing is
+            // the closest (the old backend warns and does the same).
+            module_.AddExecutionMode(main_fn_, spv::ExecutionMode::SpacingEqual);
+            break;
+        }
+        module_.AddExecutionMode(main_fn_,
+                                 tess_->topology == ::Gcn::TessellationTopology::TriangleCcw
+                                     ? spv::ExecutionMode::VertexOrderCcw
+                                     : spv::ExecutionMode::VertexOrderCw);
+    }
     if (stage_ == Stage::Geometry) {
         // Topology, output count and instance count are execution modes, i.e. module content, so
         // they come from GeometryInfo and belong to the module key.
@@ -753,9 +860,10 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               const Cfg::Dominators& dominators, const Cfg::Tree& tree, const Plan::Plan& plan,
               Stage stage, std::vector<u32>& out, Error* error,
               const VertexExportMap* exports, u32 subgroup_size, const ComputeInfo* compute,
-              const GeometryInfo* geometry, u32 user_data_binding) {
+              const GeometryInfo* geometry, const TessellationInfo* tess,
+              u32 user_data_binding, u32 resource_binding_base) {
     Builder builder{program, cfg, dominators, tree, plan, stage, exports, subgroup_size,
-                    compute, geometry, user_data_binding};
+                    compute, geometry, tess, user_data_binding, resource_binding_base};
     return builder.Run(out, error);
 }
 

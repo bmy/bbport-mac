@@ -22,6 +22,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <boost/container/small_vector.hpp>
@@ -93,6 +94,17 @@ struct DrawIndirectParams {
     u32 instance_sgpr_offset;
 };
 
+/// BB_SHADER_V2=on: one program's module from the v2 translator, kept in memory only, with the
+/// descriptor layout the module was generated for (bindings are Plan slots above
+/// ShaderV2::BindingBase; the runtime binder rebuilds each sharp from the flattened user data).
+struct V2ProgramModule {
+    vk::ShaderModule module;
+    std::vector<ShaderV2::DescriptorBinding> descriptors;
+};
+
+/// BB_SHADER_V2=on: one program's module from the v2 translator, kept in memory only, with the
+/// descriptor layout the module was generated for (bindings are Plan slots above
+
 /// The state of one pipeline selection. The GPU thread owns one (PipelineCache::sel);
 /// draw-preparation workers use their own with their register copies.
 struct PipelineSelection {
@@ -100,6 +112,8 @@ struct PipelineSelection {
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    /// The v2 stages' draw-time descriptor sources (PipelineCache::v2_modules entries).
+    std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
@@ -252,6 +266,15 @@ private:
                                    Shader::Backend::Bindings& binding);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
+    /// BB_SHADER_V2=on: translates a program for the v2 runtime adapter once and keeps the module
+    /// (keyed by program and hardware stage). Refusals are counted by ShaderV2.
+    void CompileV2Module(const Shader::Info& info, std::span<const u32> code);
+    /// The v2 module of a program and stage, or null when the gate refused it.
+    [[nodiscard]] const V2ProgramModule* FindV2Module(u64 pgm_hash,
+                                                      Shader::HwStage hw_stage) const;
+    /// The pair half of the v2 gate: both stages' modules exist and fit this draw's state, so the
+    /// selection swaps them in and marks the pipeline key. Counts refusals by reason.
+    void TryV2Stages(PipelineSelection& sel);
 
     // The pipeline cache on disk (pipeline_store.cpp).
     void WarmUp();
@@ -285,6 +308,9 @@ private:
     const PreparedDraw* used_prepared = nullptr;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
+    /// BB_SHADER_V2=on: modules of programs that fit the slice, by HashCombine(pgm_hash, stage).
+    std::unordered_map<u64, V2ProgramModule> v2_modules;
+    std::unordered_set<u64> v2_checked;
     PipelineSelection sel{}; ///< GPU thread selection state
     ComputePipelineKey compute_key{};
 

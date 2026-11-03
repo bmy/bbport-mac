@@ -116,6 +116,18 @@ bool Builder::AluSupported(Ir::Op op) const {
     }
 }
 
+Sirit::Id Builder::BallotMask(Sirit::Id predicate) {
+    module_.AddCapability(spv::Capability::GroupNonUniformBallot);
+    module_.AddCapability(spv::Capability::GroupNonUniform);
+    const Sirit::Id ballot = module_.OpGroupNonUniformBallot(Vec(T(Basic::U32), 4),
+                                                              ConstU32(3), predicate);
+    const Sirit::Id low = module_.OpCompositeExtract(T(Basic::U32), ballot, 0u);
+    const Sirit::Id high = module_.OpCompositeExtract(T(Basic::U32), ballot, 1u);
+    const Sirit::Id high64 = module_.OpShiftLeftLogical(
+        T(Basic::U64), module_.OpUConvert(T(Basic::U64), high), ConstU32(32));
+    return module_.OpBitwiseOr(T(Basic::U64), module_.OpUConvert(T(Basic::U64), low), high64);
+}
+
 bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     phase_ = "alu";
     const Sirit::Id type = TypeOf(inst.type);
@@ -586,17 +598,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     }
     case Ir::Op::Ballot: {
         if (!need(1)) return false;
-        module_.AddCapability(spv::Capability::GroupNonUniformBallot);
-        module_.AddCapability(spv::Capability::GroupNonUniform);
-        const Sirit::Id predicate = As(arg(0), T(Basic::Bool));
-        const Sirit::Id ballot = module_.OpGroupNonUniformBallot(Vec(T(Basic::U32), 4),
-                                                                  ConstU32(3), predicate);
-        const Sirit::Id low = module_.OpCompositeExtract(T(Basic::U32), ballot, 0u);
-        const Sirit::Id high = module_.OpCompositeExtract(T(Basic::U32), ballot, 1u);
-        const Sirit::Id high64 = module_.OpShiftLeftLogical(
-            T(Basic::U64), module_.OpUConvert(T(Basic::U64), high), ConstU32(32));
-        return set(module_.OpBitwiseOr(T(Basic::U64),
-                                       module_.OpUConvert(T(Basic::U64), low), high64));
+        return set(BallotMask(As(arg(0), T(Basic::Bool))));
     }
     case Ir::Op::QuadMask: {
         if (!need(1)) return false;

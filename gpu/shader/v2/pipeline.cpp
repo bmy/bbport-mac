@@ -23,7 +23,7 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                       const Spirv::VertexExportMap* exports, u32 subgroup_size,
                       const Spirv::ComputeInfo* compute, u32 user_data_binding,
                       const Plan::BufferFormatFetcher* formats,
-                      const Spirv::GeometryInfo* geometry) {
+                      const Spirv::GeometryInfo* geometry, u32 resource_binding_base) {
     Translation out;
     // A GCN wave is 64 lanes: EXEC, ballot, MBCNT and the LDS/GDS lowering assume it. The
     // runtime requests requiredSubgroupSize = 64 (render/pipeline.cpp's Wave64); a device where
@@ -85,7 +85,8 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     }
     Spirv::Error error;
     if (!Spirv::Generate(out.ir, out.cfg, out.dominators, out.tree, out.plan, stage, out.spirv,
-                         &error, exports, subgroup_size, compute, geometry, user_data_binding)) {
+                         &error, exports, subgroup_size, compute, geometry, nullptr,
+                         user_data_binding, resource_binding_base)) {
         out.reason = error.reason.empty() ? "unknown" : error.reason;
         out.detail = Trim(error.detail);
         return out;

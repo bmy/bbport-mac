@@ -56,7 +56,7 @@ Sirit::Id Builder::BufferElementVar(u32 slot, u32 bytes) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::StorageBuffer);
     module_.Name(var, "resource_" + std::to_string(slot) + (bytes == 1 ? "_u8" : "_u16"));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, slot);
+    module_.Decorate(var, spv::Decoration::Binding, slot + resource_binding_base_);
     vars[slot] = var;
     return var;
 }
@@ -179,7 +179,7 @@ Sirit::Id Builder::BufferVar(u32 slot) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::StorageBuffer);
     module_.Name(var, "resource_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, slot);
+    module_.Decorate(var, spv::Decoration::Binding, slot + resource_binding_base_);
     buffer_vars_[slot] = var;
     return var;
 }
@@ -248,7 +248,7 @@ Sirit::Id Builder::ImageVar(u32 slot) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::UniformConstant);
     module_.Name(var, "image_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, slot);
+    module_.Decorate(var, spv::Decoration::Binding, slot + resource_binding_base_);
     image_vars_[slot] = var;
     image_storage_[slot] =
         (resource.usage & Plan::UsageStore) != 0 &&
@@ -270,7 +270,7 @@ Sirit::Id Builder::SamplerVar(u32 slot) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::UniformConstant);
     module_.Name(var, "sampler_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, slot);
+    module_.Decorate(var, spv::Decoration::Binding, slot + resource_binding_base_);
     sampler_vars_[slot] = var;
     return var;
 }

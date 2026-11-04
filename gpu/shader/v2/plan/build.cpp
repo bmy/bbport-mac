@@ -21,10 +21,12 @@ using Ir::MemSpace;
 Resource* FindResource(Plan& plan, ResourceKind kind, RefKind ref, u32 root, u32 offset,
                        u32 dwords, u32 usage, const std::array<DwordSource, 8>& sources,
                        u8 source_count) {
-    // A level-zero gather needs a point-filtered sampler clone, so that use must not merge with
-    // a plain sample of the same S#: the binder could bind only one VkSampler to the slot.
+    // A level-zero gather needs a point-filtered sampler clone, and a compare use needs a
+    // depth-compare sampler; one VkSampler cannot be both variants, so each use keeps its own
+    // slot (the old path's SamplerResource dedup keys on is_depth and the post-op too).
     const u32 type_mask =
-        UsageR128 | UsageArray | (kind == ResourceKind::Sampler ? UsageGatherLevelZero : 0u);
+        UsageR128 | UsageArray |
+        (kind == ResourceKind::Sampler ? (UsageGatherLevelZero | UsageCompare) : 0u);
     for (Resource& resource : plan.resources) {
         if (resource.kind != kind || resource.ref != ref || resource.root != root ||
             resource.offset != offset || resource.dwords != dwords ||
@@ -76,6 +78,7 @@ Resource* AddTraced(Plan& plan, ResourceKind kind, const Origin& origin,
         sources[i].offset = details[i].offset;
         sources[i].value = details[i].value;
         sources[i].modified = details[i].modified;
+        sources[i].benign_ops = details[i].benign_ops;
         sources[i].patch = details[i].patch;
         sources[i].table = details[i].table;
         all_immediate = all_immediate && details[i].kind == RefKind::Immediate;
@@ -87,6 +90,7 @@ Resource* AddTraced(Plan& plan, ResourceKind kind, const Origin& origin,
         sources[0].offset = origin.offset;
         sources[0].value = origin.value;
         sources[0].modified = origin.modified;
+        sources[0].benign_ops = origin.benign_ops;
         sources[0].patch = origin.patch;
         sources[0].table = origin.table;
         all_immediate = origin.kind == RefKind::Immediate;

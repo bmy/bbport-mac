@@ -308,8 +308,14 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         case Ir::Op::FFract: return set(module_.OpFract(type, x));
         case Ir::Op::FExp2: return set(module_.OpExp2(type, x));
         case Ir::Op::FLog2: return set(module_.OpLog2(type, x));
-        case Ir::Op::FRcp:
-            return set(module_.OpFDiv(type, ConstInt(type, 1), x));
+        case Ir::Op::FRcp: {
+            // ConstInt is a raw word: the integer literal 1 as a float is the smallest
+            // denormal, not 1.0, and every reciprocal of a normal value would be zero.
+            const Sirit::Id one = type.value == T(Basic::F64).value
+                                      ? ConstInt(type, std::bit_cast<u64>(1.0))
+                                      : ConstF32(1.0f);
+            return set(module_.OpFDiv(type, one, x));
+        }
         case Ir::Op::FRsqrt: return set(module_.OpInverseSqrt(type, x));
         case Ir::Op::FSqrt: return set(module_.OpSqrt(type, x));
         case Ir::Op::FSin: return set(module_.OpSin(type, x));
@@ -711,14 +717,12 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         return set(module_.OpFConvert(T(Basic::F32), AsF16(arg(0))));
     case Ir::Op::Pack2xF16: {
         if (!need(2)) return false;
-        const auto half = [&](Sirit::Id value) {
-            const Sirit::Id bits = module_.OpBitcast(T(Basic::U16), AsF16(value));
-            return module_.OpUConvert(T(Basic::U32), bits);
-        };
-        const Sirit::Id low = half(arg(0));
-        const Sirit::Id high = module_.OpShiftLeftLogical(T(Basic::U32), half(arg(1)),
-                                                          ConstU32(16));
-        return set(module_.OpBitwiseOr(T(Basic::U32), low, high));
+        // The same GLSL pack the old backend emits for V_CVT_PKRTZ_F16_F32; its RADV lowering
+        // is the hardware's truncating pack, which two rounding OpFConverts do not reproduce.
+        const std::vector<Sirit::Id> values{AsF32(arg(0)), AsF32(arg(1))};
+        const Sirit::Id pair =
+            module_.OpCompositeConstruct(Vec(T(Basic::F32), 2), values);
+        return set(module_.OpPackHalf2x16(T(Basic::U32), pair));
     }
     case Ir::Op::UnpackF16: {
         if (!need(1)) return false;

@@ -450,9 +450,9 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
         return;
     }
     if (name == "V_CVT_PKRTZ_F16_F32") {
-        const u32 lo = Emit(Op::F32ToF16, Type::F16, false, {srcf32(0)}, 0, FlagRoundZero);
-        const u32 hi = Emit(Op::F32ToF16, Type::F16, false, {srcf32(1)}, 0, FlagRoundZero);
-        write_raw(Emit(Op::Pack2xF16, Type::B32, false, {lo, hi}));
+        // The old backend's OpPackHalf2x16 is the truncating pack here; two scalar
+        // OpFConvert + pack would round to nearest and differ by one fp16 ulp.
+        write_raw(Emit(Op::Pack2xF16, Type::B32, false, {srcf32(0), srcf32(1)}));
         return;
     }
     if (name == "V_CVT_PKNORM_U16_F32") {

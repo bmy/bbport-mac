@@ -265,6 +265,10 @@ struct VertexStageInfo {
     u32 base_instance_sgpr = NoSgpr;
     u32 max_viewport_width = 0;  ///< the clipping-disabled epilogue's window scale
     u32 max_viewport_height = 0;
+    /// PA_CL_VS_OUT_CNTL as the draw maps it onto POS1..POS3 (VertexExportMapFromControl); a
+    /// module with an EXP to 13..15 needs it to know whether a component is the point size, a
+    /// layer, a viewport index or a clip/cull distance.
+    VertexExportMap exports;
 
     bool operator==(const VertexStageInfo&) const noexcept = default;
 };

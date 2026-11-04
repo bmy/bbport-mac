@@ -208,12 +208,20 @@ private:
 
     Sirit::Id BufferAddress(const Ir::Inst& inst, const Ir::MemInfo& mem);
     Sirit::Id BufferStride(u32 slot);
+    /// Shader::PushData::buf_offsets[slot] (the byte offset below the storage alignment).
+    Sirit::Id BufferOffset(u32 slot);
+    /// That offset for the buffer a memory node addresses (zero for every other kind).
+    Sirit::Id NodeBufferOffset(const Ir::Inst& inst);
+    static constexpr u32 BufferOffsetDwords = 10; ///< PushData::buf_offsets is 40 bytes
     Sirit::Id LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address);
     Sirit::Id ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
                               bool integer, u32 base);
     Sirit::Id LodValue(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed);
     Sirit::Id LdsVar();
     Sirit::Id UnpackHalf(Sirit::Id bits, bool high);
+    /// One 16-bit component of a compressed EXP pair, unpacked by the color target's export
+    /// format (the draw's specialization constant): half, unorm or snorm.
+    Sirit::Id UnpackColor16(Sirit::Id bits, bool high, u32 mrt);
     std::vector<u32> MemResults(u32 mem_index);
 
     // ---------------------------------------------------------------------------------------

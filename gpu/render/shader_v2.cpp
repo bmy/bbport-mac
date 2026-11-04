@@ -13,10 +13,12 @@
 #include <mutex>
 #include <set>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "gcn/formats.h"
+#include "gcn/regs_raster.h"
 #include "common/hash.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
@@ -270,6 +272,18 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
         reason = "plan_shared";
         return false;
     }
+    // Off by default until the verify pass proves table descriptors bind: the binder reads the
+    // same guest words the old SRT walker copied into the flattened user data.
+    static const bool table_binder = bb_env_on("BB_SHADER_V2_TABLE") != 0;
+    // Off by default until the verify pass proves the read V# binds: the binder follows the old
+    // path's ring/ObtainBuffer choice, so this can be flipped on with data, not by default.
+    static const bool buffer_binder = bb_env_on("BB_SHADER_V2_BUFFER") != 0;
+    // The image-modifier binder and the table binder were verified apart: a sampled image
+    // whose descriptor words come from a guest table reaches the modifier path only when both
+    // slices are on, and that combination has no verify evidence yet (the title-screen pair
+    // 0b0acf50/cbbca5dc diverges by 169/255 there). Keep it refused until a run proves it.
+    bool uses_table_word = false;
+    bool has_image_mods = false;
     for (const auto& resource : plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
         if (resource.kind == ResourceKind::Constant) {
@@ -283,7 +297,8 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
             }
             continue;
         }
-        if (resource.kind != ResourceKind::Image && resource.kind != ResourceKind::Sampler) {
+        if (resource.kind != ResourceKind::Image && resource.kind != ResourceKind::Sampler &&
+            !(resource.kind == ResourceKind::Buffer && buffer_binder)) {
             reason = "plan_buffer";
             return false;
         }
@@ -293,8 +308,8 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
         }
         for (u32 i = 0; i < resource.dwords; ++i) {
             const auto& source = resource.sources[i];
-            if (source.table || source.kind == GcnV2::Plan::RefKind::Dynamic) {
-                reason = "plan_table";
+            if (source.kind == GcnV2::Plan::RefKind::Dynamic) {
+                reason = "plan_ref";
                 return false;
             }
             if (source.kind != GcnV2::Plan::RefKind::UserData &&
@@ -303,25 +318,64 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
                 return false;
             }
             if (source.modified != 0) {
-                // and/or rewrites of a descriptor dword are not applied by this binder.
+                // The tracer recognizes the game's S# dword 0 rewrites as pure sampler edits
+                // (SamplerEdit*), and the binder replays them on the raw S#. Any other and/or
+                // rewrite of a descriptor dword has no binder rule.
+                if (resource.kind == ResourceKind::Sampler &&
+                    source.modified == source.benign_ops) {
+                    continue;
+                }
                 reason = "plan_modified";
                 return false;
             }
-        }
-        if (resource.kind == ResourceKind::Image) {
-            if ((resource.usage & (GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic)) != 0) {
-                reason = "plan_storage_image";
+            uses_table_word |= source.table;
+            if (source.table && !table_binder) {
+                reason = "plan_table";
                 return false;
             }
-            if (resource.image_mods != 0) {
-                reason = "plan_image_mods";
+            if (source.table && source.kind != GcnV2::Plan::RefKind::UserData) {
+                // A table dword is read through the pointer in the user data; an immediate
+                // table address has no guest range the binder can follow.
+                reason = "plan_table";
                 return false;
             }
         }
-        if ((resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0) {
-            reason = "plan_gather_lz";
+        if (resource.kind == ResourceKind::Image &&
+            (resource.usage & (GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic)) != 0) {
+            reason = "plan_storage_image";
             return false;
         }
+        has_image_mods |= resource.kind == ResourceKind::Image && resource.image_mods != 0;
+        if (resource.kind == ResourceKind::Buffer && resource.slot >= Shader::NUM_BUFFERS) {
+            // The binder reports the bytes below the storage alignment in
+            // Shader::PushData::buf_offsets, one byte per plan slot below NUM_BUFFERS.
+            reason = "plan_buffer_offset";
+            return false;
+        }
+        if (resource.kind == ResourceKind::Buffer &&
+            (resource.usage & (GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic |
+                               GcnV2::Plan::UsageWrite)) != 0) {
+            // A V# the shader writes needs the old path's write tracking and barrier bookkeeping;
+            // the v2 binder only reads guest ranges yet.
+            reason = "plan_buffer_store";
+            return false;
+        }
+        if (resource.kind == ResourceKind::Sampler &&
+            (resource.sampler_edits & GcnV2::Plan::SamplerEditAnisoOffAtLod0) != 0) {
+            // The old path applies this mask only when the T# names a single mip
+            // (DisableAnisoIfSingleLod reads T# dword 3); the S# alone cannot tell, and the
+            // binder has no T# at bind time.
+            reason = "plan_sampler_tlod";
+            return false;
+        }
+        // The sampling modifiers (LOD, bias, derivatives, offsets, compare, LZ) select the
+        // value the module computes, not the descriptor; the one binding variant they need is
+        // the gather-LZ sampler clone (render/v2_bind_image.cpp). The modifiers the translator
+        // cannot lower (coarse derivatives, LOD clamp) fail the module before the plan.
+    }
+    if (uses_table_word && has_image_mods) {
+        reason = "plan_table_image_mods";
+        return false;
     }
     reason.clear();
     return true;
@@ -359,8 +413,9 @@ u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state) {
 }
 
 bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
-                          const Shader::Profile& profile, GcnV2::Spirv::VertexStageInfo& out,
-                          std::string& reason) {
+                          const Shader::Profile& profile,
+                          const Gcn::VsOutputControl& output_control,
+                          GcnV2::Spirv::VertexStageInfo& out, std::string& reason) {
     if (info.hw_stage != Shader::HwStage::Vertex ||
         info.sw_stage != Shader::SwStage::Vertex || runtime.sw_stage != Shader::SwStage::Vertex) {
         reason = "vs_stage";
@@ -371,6 +426,24 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.clip_disabled = vs.clip_disable;
     out.max_viewport_width = profile.max_viewport_width;
     out.max_viewport_height = profile.max_viewport_height;
+    // POS1..3 carry draw state, not program state: the same EXP target means the point size, a
+    // layer or a distance depending on PA_CL_VS_OUT_CNTL. Passing the draw's map lets the
+    // module export those components instead of being refused (export_target).
+    out.exports = GcnV2::Spirv::VertexExportMapFromControl(output_control);
+    if (profile.needs_clip_distance_emulation) {
+        // A host without clip distances cannot take the built-in this module would write; the
+        // old path lowers the distances to fragment inputs instead (pipeline_key
+        // NeedsClipDistanceEmulation). Refusing here keeps such a module from being created at
+        // all, rather than only from being paired.
+        for (const auto& position : out.exports.position) {
+            for (const auto& slot : position) {
+                if (slot.output == GcnV2::Spirv::ExportOutput::ClipDistance) {
+                    reason = "vs_clip_emulation";
+                    return false;
+                }
+            }
+        }
+    }
     out.num_input_vgprs = runtime.props.num_input_vgprs;
     if (out.num_input_vgprs > 3) {
         // The old prologue writes v0 and then v1..v3; a larger count would leave undefined
@@ -477,6 +550,11 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
     hash = HashCombine(hash, u64(info.base_vertex_sgpr));
     hash = HashCombine(hash, u64(info.base_instance_sgpr));
     hash = HashCombine(hash, u64(info.max_viewport_width) | (u64(info.max_viewport_height) << 32));
+    for (const auto& vector : info.exports.position) {
+        for (const auto& slot : vector) {
+            hash = HashCombine(hash, u64(u32(slot.output)) | (u64(slot.index) << 8));
+        }
+    }
     return hash;
 }
 
@@ -539,7 +617,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     const GcnV2::Spirv::Stage stage =
         vertex ? GcnV2::Spirv::Stage::Vertex : GcnV2::Spirv::Stage::Fragment;
     GcnV2::Translation translation =
-        GcnV2::Translate(code, stage, nullptr, 0, nullptr, user_data_binding, nullptr, nullptr,
+        GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr, 0,
+                         nullptr, user_data_binding, nullptr, nullptr,
                          vertex ? vertex_info : nullptr, BindingBase);
     if (!translation.ok) {
         result.reason = translation.reason;
@@ -549,6 +628,11 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     if (!GcnV2::Slice::ProgramCompatible(translation.ir, translation.plan, stage, result.reason)) {
         Note(false, result.reason);
         return result;
+    }
+    for (const auto& mem : translation.ir.mem) {
+        if (mem.kind == GcnV2::Ir::MemKind::Interp && mem.attr < 32) {
+            result.interp_inputs |= 1u << mem.attr;
+        }
     }
     if (!BindablePlan(translation.plan, result.reason)) {
         Note(false, result.reason);
@@ -579,19 +663,28 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             result.descriptors.push_back(descriptor);
             continue;
         }
-        if (resource.kind != ResourceKind::Image && resource.kind != ResourceKind::Sampler) {
+        if (resource.kind != ResourceKind::Buffer && resource.kind != ResourceKind::Image &&
+            resource.kind != ResourceKind::Sampler) {
             continue; // refused by BindablePlan
         }
         DescriptorBinding descriptor{};
         descriptor.binding = BindingBase + resource.slot;
-        descriptor.kind = resource.kind == ResourceKind::Image ? DescriptorKind::SampledImage
-                                                               : DescriptorKind::Sampler;
+        descriptor.kind = resource.kind == ResourceKind::Buffer ? DescriptorKind::StorageBuffer
+                          : resource.kind == ResourceKind::Image ? DescriptorKind::SampledImage
+                                                                 : DescriptorKind::Sampler;
         descriptor.dwords = u8(resource.dwords);
         descriptor.usage = u16(resource.usage);
         descriptor.sampler_edits = resource.sampler_edits;
         for (u32 i = 0; i < resource.dwords && i < 8; ++i) {
             const auto& source = resource.sources[i];
-            if (source.kind == GcnV2::Plan::RefKind::UserData) {
+            if (source.table) {
+                // A V#/T#/S# in a constant table: source.root is the user-data SGPR holding the
+                // 64-bit table pointer, source.offset the byte offset of this dword in it. The
+                // binder reads the word from guest memory (the old SRT walker's read).
+                descriptor.source[i] = source.root;
+                descriptor.table_offset[i] = source.offset;
+                descriptor.table_mask |= u8(1u << i);
+            } else if (source.kind == GcnV2::Plan::RefKind::UserData) {
                 descriptor.source[i] = FlatIndex(source);
             } else {
                 descriptor.source[i] = DescriptorBinding::FlatNone;
@@ -632,7 +725,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
 
 bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                     const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
-                    const Shader::Profile& profile, u32 v2_stages, std::string& reason) {
+                    std::span<const Shader::PsColorBuffer> fs_key_colors,
+                    const Shader::Profile& profile, u32 v2_stages, u32 v2_fs_inputs,
+                    std::string& reason) {
     if (vs.hw_stage != Shader::HwStage::Vertex || fs.hw_stage != Shader::HwStage::Fragment) {
         reason = "stage";
         return false;
@@ -648,16 +743,18 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
     }
     const auto& v = vs_runtime.hw.vs;
     if (v2_vs) {
-        // The v2 vertex module now emits the fetch inputs, the prologue's v0..v3 and the old
-        // epilogue, so only what it still does not model keeps the pair on the old path.
-        if (v.num_outputs != 0) {
-            reason = "vs_system_outputs";
-            return false;
-        }
+        // The v2 vertex module emits the fetch inputs, the prologue's v0..v3, the old epilogue
+        // and the POS1..3 exports the draw's PA_CL_VS_OUT_CNTL maps (point size, layer, viewport
+        // index, clip/cull distances). The GCN-only edge/kill/cut flags have no Vulkan output; a
+        // draw that actually exported one does not run through the old path either, so dropping
+        // them is not observed. Only what v2 still does not model keeps the pair old.
         if (v.user_clip_plane_mask != 0) {
             reason = "vs_clip_planes";
             return false;
         }
+        // Draws whose output map exports clip distances on a host without them never reach this
+        // gate with a v2 vertex module: BuildVertexStageInfo refuses to build one (the module
+        // would write the built-in the old path lowers to fragment inputs).
         if (v.motion_vectors) {
             reason = "vs_motion";
             return false;
@@ -703,10 +800,17 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason = "fs_depth_format";
         return false;
     }
-    for (u32 i = 0; i < std::min<u32>(f.num_inputs, 32); ++i) {
-        const auto param = Shader::IR::Attribute(u32(Shader::IR::Attribute::Param0) + i);
-        if (!fs.loads.GetAny(param)) {
+    // The module reads its VINTRP attributes (location = attr); the old module binds each one
+    // at the draw's SPI offset. The two differ for some pairs (the old module then reads another
+    // vertex output), and a preloaded program's Info stores only its persistent prefix, so its
+    // `loads` mask is empty: the module's own input list is what has to be checked here.
+    for (u32 i = 0; i < 32; ++i) {
+        if ((v2_fs_inputs & (1u << i)) == 0) {
             continue;
+        }
+        if (i >= f.num_inputs) {
+            reason = "fs_input_slot";
+            return false;
         }
         const auto& input = f.inputs[i];
         if (input.IsDefault()) {
@@ -721,6 +825,12 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
             reason = "fs_input_location";
             return false;
         }
+        // Only an attribute the old module loads is one it declares; an attribute it does not
+        // read needs no qualifier here. A preloaded program's Info is its persistent prefix
+        // only, so its mask and qualifiers are empty together.
+        if (!fs.loads.GetAny(Shader::IR::Attribute(u32(Shader::IR::Attribute::Param0) + i))) {
+            continue;
+        }
         const auto [primary, auxiliary] = fs.fs_interpolation[i];
         if (primary != Shader::Qualifier::Smooth || auxiliary != Shader::Qualifier::None) {
             reason = "fs_interp";
@@ -731,19 +841,58 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         if ((fs.mrt_mask & (1u << cb)) == 0) {
             continue;
         }
+        if (cb >= fs_key_colors.size()) {
+            reason = "fs_color_key";
+            return false;
+        }
         const auto& color = fs_runtime.hw.fs.color_buffers[cb];
-        // The module writes 32-bit float components (compressed exports are unpacked as halves,
-        // spirv_memory.cpp EmitExport): 32-bit layouts and ABGR_FP16 targets carry those values
-        // unchanged. The other 16-bit targets need a format-specific unpack the module does not
-        // emit, and Zero writes nothing.
+        // An export format of Zero (the SPI_SHADER_COL_FORMAT nibble) means the draw drops this
+        // target's export, as the old frontend does. That is accepted only for the dummy V# such
+        // a draw carries (an invalid data format: the renderer makes a placeholder image, no
+        // attachment is written); a zero format over a real V# would leave the module storing
+        // its previous (undefined) output value into a live attachment, so it stays refused.
+        // The format comes from the pipeline key: the runtime info's copy is normalized away on
+        // hosts without the unorm fixup (RuntimeInfo::NormalizeColorBuffers).
+        if (color.export_format == ::Gcn::ShaderExportFormat::Zero) {
+            if (fs_key_colors[cb].data_format == ::Gcn::DataFormat::FormatInvalid) {
+                continue;
+            }
+            reason = "fs_color_zero_target";
+            return false;
+        }
+        // The module writes float components: uncompressed 32-bit layouts, and the compressed
+        // 16-bit targets whose pair is unpacked by the format the draw selects (a specialization
+        // constant, spirv_memory.cpp UnpackColor16). The integer 16-bit targets keep integer
+        // attachment types the module's float outputs do not model. The gate cannot see whether
+        // an instruction is compressed (that is instruction state), so an uncompressed export
+        // with a 16-bit format is admitted too; the module then writes nothing, as the old
+        // BB_SPEC_CONST path does.
         switch (color.export_format) {
         case ::Gcn::ShaderExportFormat::ABGR_32:
         case ::Gcn::ShaderExportFormat::R_32:
         case ::Gcn::ShaderExportFormat::GR_32:
         case ::Gcn::ShaderExportFormat::AR_32:
         case ::Gcn::ShaderExportFormat::ABGR_FP16:
+        case ::Gcn::ShaderExportFormat::ABGR_UNORM16:
+        case ::Gcn::ShaderExportFormat::ABGR_SNORM16:
             break;
         default:
+            // One line per (program, format) the gate does not model, bounded: the reason alone
+            // does not say whether the target is an integer 16-bit one or a disabled export.
+            {
+                static std::mutex color_mutex;
+                static std::set<std::tuple<u64, u32, u32, u32>> color_seen;
+                std::scoped_lock color_lock{color_mutex};
+                const auto key = std::tuple<u64, u32, u32, u32>{
+                    fs.pgm_hash, u32(color.export_format), u32(color.data_format),
+                    u32(color.num_format)};
+                if (color_seen.size() < 24 && color_seen.insert(key).second) {
+                    std::printf("V2 off: color format: ps %016llx export %u data %u number %u\n",
+                                static_cast<unsigned long long>(fs.pgm_hash),
+                                u32(color.export_format), u32(color.data_format),
+                                u32(color.num_format));
+                }
+            }
             reason = "fs_color_format";
             return false;
         }

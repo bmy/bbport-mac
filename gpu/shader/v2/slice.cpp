@@ -29,10 +29,8 @@ bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan, Spirv
     for (const Ir::MemInfo& mem : program.mem) {
         switch (mem.kind) {
         case Ir::MemKind::Export:
-            if (mem.exp_target >= 13 && mem.exp_target <= 15) {
-                reason = "export_system";
-                return false;
-            }
+            // POS1..3 (13..15) need the draw's PA_CL_VS_OUT_CNTL map; EmitExport refuses them
+            // with export_target when the caller passed none, so the module is never guessed.
             if ((mem.flags & Ir::MemCompr) != 0) {
                 // A compressed system export has no modeled meaning. A compressed MRT export is
                 // emitted as two unpacked 16-bit components per VGPR pair (EmitExport); its mask

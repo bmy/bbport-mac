@@ -17,8 +17,13 @@
 namespace Shader {
 struct Info;
 struct Profile;
+struct PsColorBuffer;
 struct RuntimeInfo;
 } // namespace Shader
+
+namespace Gcn {
+struct VsOutputControl;
+} // namespace Gcn
 
 namespace GcnV2::Spirv {
 struct VertexStageInfo;
@@ -56,12 +61,18 @@ enum class DescriptorKind : u8 {
     SampledImage,
     StorageImage,
     Sampler,
+    /// The 64 KiB GDS window (BufferCache::GetGdsBuffer) at byte offset 0: compute append/consume
+    /// addresses the counter as `(M0[31:16] + DS offset) / 4` dwords from the window's start.
+    GdsBuffer,
 };
 
 /// One draw-time descriptor of a v2 module: where the dwords of its V#/T#/S# come from. The
-/// dwords are read from the stage's flattened user data at `source[i]` (a flat dword index), or
-/// are the immediate bits in `immediate[i]`; the binder rebuilds the sharp and binds a Vulkan
-/// object. Resources the binder cannot rebuild (a table, a buffer) are refused by the gate.
+/// dwords are read from the stage's flattened user data at `source[i]` (a flat dword index), are
+/// the immediate bits in `immediate[i]`, or -- when `table_mask` has bit i -- are read from the
+/// guest constant table the user-data pointer at `source[i]` names, at byte offset
+/// `table_offset[i]` (the old SRT walker's read); the binder rebuilds the sharp and binds a
+/// Vulkan object. Resources the binder cannot rebuild (a written or formatted V#) are refused by
+/// the gate.
 struct DescriptorBinding {
     static constexpr u32 FlatNone = 0xFFFFFFFFu;
     u32 binding = 0;
@@ -69,12 +80,17 @@ struct DescriptorBinding {
     u8 dwords = 0;
     u16 usage = 0; ///< GcnV2::Plan::ResourceUsage bits (arrayed, compare, gather-lz)
     u32 sampler_edits = 0; ///< GcnV2::Plan::SamplerEdit bits of the S#
+    u8 table_mask = 0; ///< bit i: source[i] is the table pointer's flat SGPR index
     std::array<u32, 8> source{};
     std::array<u32, 8> immediate{};
+    std::array<u32, 8> table_offset{}; ///< byte offset in the table of a table_mask dword
 };
 
 inline constexpr u32 UserDataBindingVertex = 65534;
 inline constexpr u32 UserDataBindingFragment = 65535;
+/// The guest constant table a user-data SGPR points at (spirv_resource.cpp ConstantVar): a V#
+/// stored in a table is read through this binding when the module needs its stride at run time.
+inline constexpr u32 ConstantTableBindingBase = 16384;
 
 /// The user-data binding of a software stage (u32(Shader::SwStage)); the vertex stage has its
 /// own because both stages of a draw bind different records at the same time.
@@ -85,6 +101,11 @@ struct Generated {
     std::string reason; ///< refusal class when !ok
     std::vector<u32> spirv;
     std::vector<DescriptorBinding> descriptors; ///< Plan resources (empty in this slice)
+    /// Bit i: the module interpolates fragment attribute i (VINTRP) at that location. The draw
+    /// gate compares it with the old path's locations, which are the draw's SPI offsets: the
+    /// pipeline cache stores only InfoPersistent, so a preloaded old module's `loads` mask is
+    /// empty and cannot name the inputs.
+    u32 interp_inputs = 0;
     u32 user_data_binding = UserDataBindingFragment;
 };
 
@@ -96,6 +117,7 @@ struct Generated {
 [[nodiscard]] bool BuildVertexStageInfo(const Shader::Info& info,
                                         const Shader::RuntimeInfo& runtime,
                                         const Shader::Profile& profile,
+                                        const Gcn::VsOutputControl& output_control,
                                         GcnV2::Spirv::VertexStageInfo& out,
                                         std::string& reason);
 
@@ -120,10 +142,17 @@ void NoteRefusal(std::string reason);
 
 /// The draw-state half of the gate: a v2 VS/PS pair is equivalent to the old one only when the
 /// old epilogues, interpolation mapping and color exports are the identity this slice emits.
+/// `fs_key_colors` are the pipeline key's color buffers: the runtime info drops the data formats
+/// on hosts without the unorm fixup (RuntimeInfo::NormalizeColorBuffers), and the gate needs the
+/// draw's real one to tell a dummy V# from a live attachment.
+/// `v2_fs_inputs` is the fragment module's Generated::interp_inputs (0 when it has no v2
+/// fragment stage or reads no VINTRP attribute), so the check names the attributes the module
+/// actually reads.
 [[nodiscard]] bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                                   const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
+                                  std::span<const Shader::PsColorBuffer> fs_key_colors,
                                   const Shader::Profile& profile, u32 v2_stages,
-                                  std::string& reason);
+                                  u32 v2_fs_inputs, std::string& reason);
 
 /// Statistics: a pair was bound to v2 modules, or refused for `reason` after both modules existed.
 void NotePair(bool used, std::string reason);

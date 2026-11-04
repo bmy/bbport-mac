@@ -222,8 +222,16 @@ Sirit::Id Builder::As(Sirit::Id value, Sirit::Id type) {
     }
     if (from.value == T(Basic::Bool).value) {
         // A predicate is not bit-castable to a number: materialize the 0/1 value instead.
-        const Sirit::Id result =
-            module_.OpSelect(type, value, ConstInt(type, 1), ConstInt(type, 0));
+        // The one of a float type is 1.0, not the raw word 1 (the smallest denormal).
+        Sirit::Id one = ConstInt(type, 1);
+        if (type.value == T(Basic::F32).value) {
+            one = ConstF32(1.0f);
+        } else if (type.value == T(Basic::F64).value) {
+            one = ConstInt(type, std::bit_cast<u64>(1.0));
+        } else if (type.value == T(Basic::F16).value) {
+            one = ConstInt(type, 0x3c00u);
+        }
+        const Sirit::Id result = module_.OpSelect(type, value, one, ConstInt(type, 0));
         spv_types_[result.value] = type;
         return result;
     }

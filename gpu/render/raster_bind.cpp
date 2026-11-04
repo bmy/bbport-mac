@@ -329,6 +329,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     set_write_index = 0;
     set_writes.clear();
     buffer_infos.clear();
+    constant_table_infos.clear();
     image_infos.clear();
     // bbport: G-buffer passes sample material textures with the temporal upscaler's negative
     // bias, so it restores the detail of the output's mip level (FSR guides: log2(render /
@@ -379,176 +380,11 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             }
             const u32 stage_index = u32(stage->sw_stage);
             if ((pipeline->V2Stages() & (1u << stage_index)) != 0) {
-                // BB_SHADER_V2: the stage reads its flattened user data (SGPRs and what the SRT
-                // walker copied for them) from a storage buffer at its own binding. Copied per
-                // draw into the stream buffer, like the old backend's Flatbuf resource.
-                set_writes.resize(set_writes.size() + 1);
-                const auto flat = stage->FlatUserData();
-                // At least the SGPR word the module may index, zero-filled: a descriptor range
-                // of zero bytes is not a valid storage buffer.
-                std::array<u32, Shader::NUM_USER_DATA_REGS> padded{};
-                const u32* data = flat.data();
-                size_t words = flat.size();
-                if (words < padded.size()) {
-                    std::ranges::copy(flat, padded.begin());
-                    data = padded.data();
-                    words = padded.size();
-                }
-                const u32 size = u32(words * sizeof(u32));
-                auto& stream = buffer_cache.GetStreamBuffer();
-                const u64 offset = stream.Copy(data, size, instance.StorageMinAlignment());
-                buffer_infos.emplace_back(stream.Handle(), offset, size);
-                set_writes[set_write_index++] = vk::WriteDescriptorSet{
-                    .dstBinding = ShaderV2::UserDataBinding(stage_index),
-                    .dstArrayElement = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eStorageBuffer,
-                    .pBufferInfo = &buffer_infos.back(),
-                };
-                uses_dma |= stage->uses_dma;
-                // The module's own sampled images and samplers: rebuild each sharp from the
-                // stage's flattened user data (the same record the SSBO carries) and bind it at
-                // its Plan slot.
-                const auto v2_resources = pipeline->V2Descriptors(stage_index);
-                if (!v2_resources.empty()) {
-                    // image_infos/buffer_infos are static_vectors: their storage does not move,
-                    // so a write's pointer stays valid as later resources are appended (a
-                    // reserve above the fixed capacity would throw instead).
-                    set_writes.resize(set_writes.size() + v2_resources.size());
-                    for (const auto& resource : v2_resources) {
-                    if (resource.kind == ShaderV2::DescriptorKind::Constants) {
-                        // S_LOAD through a constant table: the pointer is the user-data SGPR
-                        // pair at `source[0]`, the module reads at the SMRD offsets from it.
-                        const u32 root = resource.source[0];
-                        VAddr address = 0;
-                        if (root + 1 < flat.size()) {
-                            address = VAddr(flat[root]) | (VAddr(flat[root + 1]) << 32);
-                        }
-                        const u32 table_size =
-                            resource.immediate[0] + u32(resource.dwords) * sizeof(u32);
-                        const VideoCore::Buffer* buffer = nullptr;
-                        u64 table_offset = 0;
-                        if (address != 0) {
-                            std::tie(buffer, table_offset) =
-                                buffer_cache.ObtainBuffer(address, table_size, false);
-                        }
-                        // An offset the device cannot express (storage alignment) would be a
-                        // validation error: bind zeros and say so once. A null table is what
-                        // the old path reads as zeros too.
-                        const bool usable =
-                            buffer != nullptr &&
-                            table_offset % instance.StorageMinAlignment() == 0;
-                        if (!usable) {
-                            static std::atomic<u32> told{0};
-                            if (address != 0 && told.fetch_add(1) < 8) {
-                                std::printf("V2 constants: table %#llx+%u unaligned (%llu)\n",
-                                            (unsigned long long)address, table_size,
-                                            (unsigned long long)table_offset);
-                            }
-                            static thread_local std::vector<u32> zeros;
-                            zeros.assign((table_size + 3) / 4, 0u);
-                            auto& zero_stream = buffer_cache.GetStreamBuffer();
-                            const u64 zero_offset = zero_stream.Copy(
-                                zeros.data(), table_size, instance.StorageMinAlignment());
-                            buffer_infos.emplace_back(zero_stream.Handle(), zero_offset,
-                                                      table_size);
-                        } else {
-                            buffer_infos.emplace_back(buffer->Handle(), table_offset, table_size);
-                            bound_buffers.emplace_back(buffer, table_offset, table_size, false,
-                                                       address);
-                        }
-                        set_writes[set_write_index++] = vk::WriteDescriptorSet{
-                            .dstBinding = resource.binding,
-                            .dstArrayElement = 0,
-                            .descriptorCount = 1,
-                            .descriptorType = vk::DescriptorType::eStorageBuffer,
-                            .pBufferInfo = &buffer_infos.back(),
-                        };
-                        continue;
-                    }
-                    std::array<u32, 8> dwords{};
-                    bool readable = true;
-                    for (u32 i = 0; i < resource.dwords; ++i) {
-                        if (resource.source[i] == ShaderV2::DescriptorBinding::FlatNone) {
-                            dwords[i] = resource.immediate[i];
-                        } else if (resource.source[i] < flat.size()) {
-                            dwords[i] = flat[resource.source[i]];
-                        } else {
-                            readable = false;
-                        }
-                    }
-                    const bool depth = (resource.usage & u32(GcnV2::Plan::UsageCompare)) != 0;
-                    if (resource.kind == ShaderV2::DescriptorKind::Sampler) {
-                        Gcn::Sampler sharp{};
-                        std::memcpy(&sharp, dwords.data(), sizeof(sharp));
-                        if (readable) {
-                            sharp = GcnV2::Plan::ApplySamplerEdits(sharp, resource.sampler_edits);
-                            ForceAnisotropy(sharp, depth);
-                        }
-                        image_infos.emplace_back(
-                            readable ? texture_cache.GetSampler(sharp, Regs().ta_bc_base, depth,
-                                                                sampler_lod_bias)
-                                     : vk::Sampler{},
-                            VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
-                        set_writes[set_write_index++] = vk::WriteDescriptorSet{
-                            .dstBinding = resource.binding,
-                            .dstArrayElement = 0,
-                            .descriptorCount = 1,
-                            .descriptorType = vk::DescriptorType::eSampler,
-                            .pImageInfo = &image_infos.back(),
-                        };
-                        continue;
-                    }
-                    Gcn::Image sharp{};
-                    std::memcpy(&sharp, dwords.data(), sizeof(sharp));
-                    if (!readable) {
-                        image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                                 vk::ImageLayout::eShaderReadOnlyOptimal);
-                        set_writes[set_write_index++] = vk::WriteDescriptorSet{
-                            .dstBinding = resource.binding,
-                            .dstArrayElement = 0,
-                            .descriptorCount = 1,
-                            .descriptorType = vk::DescriptorType::eSampledImage,
-                            .pImageInfo = &image_infos.back(),
-                        };
-                        continue;
-                    }
-                    Shader::ImageResource descriptor{};
-                    descriptor.is_depth = depth;
-                    descriptor.is_array = (resource.usage & u32(GcnV2::Plan::UsageArray)) != 0;
-                    // The native image, not a reduced scene proxy: the v2 module's view is the
-                    // T# itself and has no proxy-aware coordinate path.
-                    descriptor.needs_native = true;
-                    auto& entry = CachedImageDescEntry(sharp, descriptor);
-                    VideoCore::ImageId image_id = texture_cache.FindImage(entry.desc);
-                    // The same bookkeeping as BindTextures: an image sampled by this draw is
-                    // marked bound, so a color attachment of the same draw picks the
-                    // feedback-loop layout and a reduced pass leaves the image alone; a stencil
-                    // image is read through its associated depth image.
-                    if (const auto depth_image_id = texture_cache.GetAssociatedDepth(
-                            texture_cache.GetImage(image_id))) {
-                        image_id = depth_image_id;
-                    }
-                    auto& image = texture_cache.GetImage(image_id);
-                    if (image.binding.is_bound) {
-                        image.binding.force_general |= descriptor.is_written;
-                    }
-                    image.binding.is_bound = 1u;
-                    bound_images.emplace_back(image_id);
-                    auto& view = texture_cache.FindTexture(image_id, entry.desc, nullptr, true);
-                    needs_barrier |= TransitSampled(image, entry.desc, image.binding, false);
-                    image.usage.texture = 1u;
-                    image_infos.emplace_back(VK_NULL_HANDLE, *view.image_view,
-                                             image.backing->state.layout);
-                    set_writes[set_write_index++] = vk::WriteDescriptorSet{
-                        .dstBinding = resource.binding,
-                        .dstArrayElement = 0,
-                        .descriptorCount = 1,
-                        .descriptorType = vk::DescriptorType::eSampledImage,
-                        .pImageInfo = &image_infos.back(),
-                    };
-                    }
-                }
+                // One call into the v2 binder: the Plan descriptors (sampled images, samplers,
+                // constant tables) and the stage's flattened user data.
+                BindV2Descriptors(*pipeline, *stage, stage_index,
+                                  pipeline->V2Descriptors(stage_index), uses_dma,
+                                  set_write_index);
                 continue;
             }
             set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +

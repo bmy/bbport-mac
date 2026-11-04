@@ -104,7 +104,7 @@ enum class Op : u16 {
     CvtUToF,
     F32ToF16, ///< flags: FlagRoundZero (round toward zero)
     F16ToF32,
-    Pack2xF16, ///< two F16 -> B32
+    Pack2xF16, ///< two F32 -> B32 as an f16 pair, round toward zero (the hardware pack)
     UnpackF16, ///< B32 -> F16; flags: FlagHigh selects the high half
     PackNormU16,
     PackNormI16,

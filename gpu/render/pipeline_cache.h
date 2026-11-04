@@ -104,6 +104,7 @@ struct DrawIndirectParams {
 struct V2ProgramModule {
     vk::ShaderModule module;
     std::vector<ShaderV2::DescriptorBinding> descriptors;
+    u32 interp_inputs = 0; ///< Generated::interp_inputs (fragment stage's attributes)
 };
 
 /// BB_SHADER_V2=on: one program's module from the v2 translator, kept in memory only, with the

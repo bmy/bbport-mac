@@ -481,6 +481,11 @@ private:
     void BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                       bool on_helper = false);
+    /// One v2 stage: its flattened user data as a storage buffer and the Plan descriptors at
+    /// their slots (render/v2_bind_image.cpp).
+    void BindV2Descriptors(const Pipeline& pipeline, const Shader::Info& stage, u32 stage_index,
+                           std::span<const ShaderV2::DescriptorBinding> descriptors,
+                           bool& uses_dma, u32& write_index);
     bool BindResources(const Pipeline* pipeline);
     /// The layout transition of an image a shader reads (or writes, `is_storage`); true when
     /// it records a barrier.
@@ -620,6 +625,11 @@ private:
     std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
     boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
+    /// The guest constant tables a v2 module reads a V#'s stride from
+    /// (ShaderV2::ConstantTableBindingBase + SGPR): separate from the buffers so the old path's
+    /// capacity is not shared with the v2 table ABI.
+    boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_USER_DATA_REGS>
+        constant_table_infos;
     boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
     struct BoundBuffer {
         const VideoCore::Buffer* buffer;
@@ -951,6 +961,34 @@ private:
         }
         return nullptr;
     }
+    /// The same, for the v2 binder: it rebuilds a V# from user data, so it knows the guest range
+    /// the old path's buffer index would name, not that index. The copied size can differ from
+    /// the V# the module reads (the ring holds at least the clamped range from the address).
+    const RingBinding* FindRingBinding(const Shader::Info& stage, VAddr address) const {
+        for (u32 i = 0; i < num_ring_stages; ++i) {
+            if (ring_stages[i].info != &stage) {
+                continue;
+            }
+            for (u32 j = 0; j < ring_stages[i].count; ++j) {
+                const auto& binding = ring_stages[i].bindings[j];
+                if (binding.address == address) {
+                    return binding.offset >= RingNotCopied ? nullptr : &binding;
+                }
+            }
+            return nullptr;
+        }
+        return nullptr;
+    }
+    /// The v2 binder's storage buffer arm (render/v2_bind_buffer.cpp): a read-only V# of the
+    /// plan, bound from the constant-ring copy or the BufferCache like the old path.
+    void BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stage,
+                      std::span<const u32> flat, const ShaderV2::DescriptorBinding& resource,
+                      u32& set_write_index);
+    /// The compute slice's V# and GDS arms (render/v2_bind_compute.cpp): a dispatch's V# may be
+    /// written, so it follows the old compute path's write tracking rather than the draw binder.
+    void BindV2ComputeBuffer(const Shader::Info& stage, std::span<const u32> flat,
+                             const ShaderV2::DescriptorBinding& resource, u32& set_write_index);
+    void BindV2GdsBuffer(const ShaderV2::DescriptorBinding& resource, u32& set_write_index);
     std::unique_ptr<ConstantRing> constant_ring;
     std::unique_ptr<class OcclusionQueries> occlusion;
     std::unique_ptr<class ButtonPrompts> prompts; ///< bbport: the key guide icons for the device in use

@@ -56,6 +56,7 @@ extern char** environ;
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
 #include "render/shader_capture.h"
+#include "render/v2_bind_compute.h"
 #include "render/vk_draw_prep.h"
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
@@ -640,6 +641,10 @@ bool PipelineCache::RefreshComputeKey() {
     }
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
+    // BB_SHADER_V2=on: the dispatch's program through the v2 translator, when the plan's resources
+    // are the ones the compute binder rebuilds from the dispatch's user data. A refusal leaves the
+    // old selection (and its key) as it was.
+    ShaderV2Compute::TryStage(sel, cs, cs_params.code, instance, compute_key.value);
     return true;
 }
 

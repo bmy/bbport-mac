@@ -428,10 +428,16 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         if (CompileTrace()) std::printf("Compile: compute pipeline %#llx\n", (unsigned long long)std::hash<ComputePipelineKey>{}(compute_key));
         CompileTimer timer{BbCompileLog::Kind::Compute, std::hash<ComputePipelineKey>{}(compute_key)};
         ComputePipeline::SerializationSupport sdata{};
+        const auto* v2_descriptors = sel.v2_descriptors[u32(Shader::SwStage::Compute)];
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *sel.infos[0],
-                                                       sel.modules[0], sdata, false);
-        PipelineStore::SaveCompute(compute_key, sdata);
+                                                       sel.modules[0], sdata, false,
+                                                       v2_descriptors);
+        // v2 modules live in memory only (like the draw ones): a stored pipeline would be rebuilt
+        // from the driver cache with the backend's layout and no v2 module.
+        if (v2_descriptors == nullptr) {
+            PipelineStore::SaveCompute(compute_key, sdata);
+        }
     }
     return it->second.get();
 }
@@ -472,11 +478,22 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         }
         return; // ShaderV2 counted the refusal
     }
+    // BB_SHADER_V2_SPIRV_DUMP=<dir>: every generated module as a .spv file for spirv-dis.
+    static const char* spirv_dump_dir = bb_env("BB_SHADER_V2_SPIRV_DUMP");
+    if (spirv_dump_dir != nullptr && !generated.spirv.empty()) {
+        const std::string path = fmt::format("{}/v2_{:016x}_{}.spv", spirv_dump_dir,
+                                             u64(info.pgm_hash), u32(info.sw_stage));
+        if (FILE* file = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(generated.spirv.data(), sizeof(u32), generated.spirv.size(), file);
+            std::fclose(file);
+        }
+    }
     const vk::Device device = instance.GetDevice();
     const vk::ShaderModule module = CompileSPV(generated.spirv, device);
     SetObjectName(device, module,
                   fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
-    v2_modules.emplace(key, V2ProgramModule{module, std::move(generated.descriptors)});
+    v2_modules.emplace(key, V2ProgramModule{module, std::move(generated.descriptors),
+                                            generated.interp_inputs});
 }
 
 const V2ProgramModule* PipelineCache::FindV2Module(u64 pgm_hash, u32 sw_stage,
@@ -517,7 +534,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     GcnV2::Spirv::VertexStageInfo vs_state{};
     u64 vs_state_hash = 0;
     const bool vs_state_ok = ShaderV2::BuildVertexStageInfo(
-        *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], profile, vs_state, vs_reason);
+        *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], profile,
+        regs.vs_output_control, vs_state, vs_reason);
     if (!vs_state_ok) {
         // A copy: the pair detail below names the reason for a not_generated draw.
         ShaderV2::NoteRefusal(vs_reason);
@@ -567,8 +585,9 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         stages |= 1u << u32(Shader::SwStage::Fragment);
     }
     if (!ShaderV2::PairCompatible(*vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], *fs,
-                                  selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile,
-                                  stages, reason)) {
+                                  selection.runtime_infos[u32(Shader::SwStage::Fragment)],
+                                  selection.graphics_key.color_buffers, profile, stages,
+                                  fs_module != nullptr ? fs_module->interp_inputs : 0, reason)) {
         refuse(std::move(reason));
         return;
     }

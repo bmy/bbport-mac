@@ -71,12 +71,19 @@ Pipeline::~Pipeline() = default;
 void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                              const std::string& debug_name) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
+    // A V# stored in a guest constant table is read at run time through the table pointer at
+    // ConstantTableBindingBase + the user-data SGPR (spirv_resource.cpp ConstantVar; BufferStride
+    // uses it for an indexed buffer's stride). The table binder resolves the V# itself, but the
+    // module also names that binding, so the layout must declare it. One entry per SGPR, shared
+    // by stages that use the same one.
+    boost::container::small_vector<std::pair<u32, vk::ShaderStageFlags>, 16> v2_tables;
     u32 binding{};
     u32 descriptors{};
     for (const Shader::Info* stage : stages) {
         if (!stage) {
             continue;
         }
+        const auto stage_bit = SwStageBits[u32(stage->sw_stage)];
         // BB_SHADER_V2=on: the stage's layout is the v2 ABI's: set 0, the Plan resources at
         // their slots and its flattened user data as a storage buffer above the old backend's
         // bindings (ShaderV2::BindingBase), so a mixed pair never aliases them.
@@ -85,7 +92,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 .binding = ShaderV2::UserDataBinding(u32(stage->sw_stage)),
                 .descriptorType = vk::DescriptorType::eStorageBuffer,
                 .descriptorCount = 1,
-                .stageFlags = SwStageBits[u32(stage->sw_stage)],
+                .stageFlags = stage_bit,
             });
             ++descriptors;
             // The module's own resources: binding = Plan slot, the type the generator picked.
@@ -101,9 +108,28 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                                         ? vk::DescriptorType::eStorageImage
                                         : vk::DescriptorType::eStorageBuffer,
                     .descriptorCount = 1,
-                    .stageFlags = SwStageBits[u32(stage->sw_stage)],
+                    .stageFlags = stage_bit,
                 });
                 ++descriptors;
+                if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                    continue;
+                }
+                for (u32 i = 0; i < descriptor.dwords && i < descriptor.source.size(); ++i) {
+                    if ((descriptor.table_mask & (1u << i)) == 0) {
+                        continue;
+                    }
+                    const u32 table_binding =
+                        ShaderV2::ConstantTableBindingBase + descriptor.source[i];
+                    const auto it = std::find_if(v2_tables.begin(), v2_tables.end(),
+                                                 [table_binding](const auto& entry) {
+                                                     return entry.first == table_binding;
+                                                 });
+                    if (it == v2_tables.end()) {
+                        v2_tables.emplace_back(table_binding, stage_bit);
+                    } else {
+                        it->second |= stage_bit;
+                    }
+                }
             }
             continue;
         }
@@ -113,7 +139,6 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         if (vertex) {
             binding = Shader::Backend::VertexUnifiedBase;
         }
-        const auto stage_bit = SwStageBits[u32(stage->sw_stage)];
         const auto add = [&](vk::DescriptorType type, u32 count) {
             bindings.push_back({
                 .binding = binding,
@@ -138,6 +163,15 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         if (vertex) {
             binding = before;
         }
+    }
+    for (const auto& [table_binding, table_stages] : v2_tables) {
+        bindings.push_back({
+            .binding = table_binding,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = table_stages,
+        });
+        ++descriptors;
     }
     uses_push_descriptors = descriptors < instance.MaxPushDescriptors();
     const auto device = instance.GetDevice();
@@ -281,9 +315,17 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
                                  const Shader::Info& info, vk::ShaderModule module,
-                                 SerializationSupport& sdata, bool preloading)
+                                 SerializationSupport& sdata, bool preloading,
+                                 const std::vector<ShaderV2::DescriptorBinding>* v2_descriptors_)
     : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{compute_key_} {
     stages[u32(Shader::SwStage::Compute)] = &info;
+    // Before the layouts: a v2 module's bindings are its Plan slots, so the old backend's
+    // per-resource bindings must not be declared for this pipeline.
+    if (v2_descriptors_ != nullptr) {
+        constexpr u32 stage = u32(Shader::SwStage::Compute);
+        v2_stages |= 1u << stage;
+        v2_descriptors[stage] = *v2_descriptors_;
+    }
     const auto debug_name = GetDebugString();
     CreateLayouts(vk::ShaderStageFlagBits::eCompute, "Compute", debug_name);
     const vk::ComputePipelineCreateInfo pipeline_ci{

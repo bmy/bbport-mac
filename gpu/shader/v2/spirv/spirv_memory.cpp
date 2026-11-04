@@ -167,7 +167,23 @@ Sirit::Id Builder::BufferAddress(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if (mem.offset_arg != Ir::NoArg) {
         add(Value(inst.args[mem.offset_arg]));
     }
+    if (const Sirit::Id offset = NodeBufferOffset(inst); offset.value != 0) {
+        add(offset);
+    }
     return address;
+}
+
+Sirit::Id Builder::NodeBufferOffset(const Ir::Inst& inst) {
+    // A read V# is bound at the storage alignment below its guest base address; the binder puts
+    // the remaining bytes in PushData::buf_offsets, as the old backend's DefineBufferProperties
+    // reads them. Only a plan Buffer is bound that way: the constant table and the fallback
+    // buffers are bound at their own start and carry no offset.
+    const u32 slot = plan_.node_slots[inst.imm];
+    if (slot != Plan::NoSlot && slot < plan_.resources.size() &&
+        plan_.resources[slot].kind == Plan::ResourceKind::Buffer) {
+        return BufferOffset(slot);
+    }
+    return {};
 }
 
 Sirit::Id Builder::LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
@@ -202,6 +218,11 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     Sirit::Id address = ConstU32(mem.offset);
     if (mem.offset_arg != Ir::NoArg) {
         address = module_.OpIAdd(T(Basic::U32), address, AsU32(Value(inst.args[mem.offset_arg])));
+    }
+    // An S_LOAD through a traced read V# reads the same descriptor as a vector load, so it needs
+    // the same sub-alignment bytes; the constant-table fallback binds at its own start (zero).
+    if (const Sirit::Id offset = NodeBufferOffset(inst); offset.value != 0) {
+        address = module_.OpIAdd(T(Basic::U32), address, offset);
     }
     const std::vector<u32> results = MemResults(inst.imm);
     for (u32 word = 0; word < mem.words; ++word) {
@@ -503,6 +524,28 @@ Sirit::Id Builder::UnpackHalf(Sirit::Id bits, bool high) {
     }
     const Sirit::Id low = module_.OpUConvert(T(Basic::U16), value);
     return module_.OpFConvert(T(Basic::F32), module_.OpBitcast(T(Basic::F16), low));
+}
+
+Sirit::Id Builder::UnpackColor16(Sirit::Id bits, bool high, u32 mrt) {
+    // A compressed EXP writes two 16-bit components per source VGPR; how they decode is the
+    // color target's export format, which the draw supplies as a specialization constant (the
+    // same value the old frontend's AbiV2::Unpack2x16Spec selects on). The module's MRT output
+    // is float, which is also what Vulkan expects for 16-bit unorm/snorm attachments.
+    const Sirit::Id word = AsU32(bits);
+    const Sirit::Id format = SpecConstantU32(Shader::AbiV2::ColorExportFormatSpecId(mrt));
+    const auto component = [&](Sirit::Id vector) {
+        return module_.OpCompositeExtract(T(Basic::F32), vector, high ? 1u : 0u);
+    };
+    Sirit::Id result = UnpackHalf(word, high);
+    const auto select = [&](::Gcn::ShaderExportFormat value, Sirit::Id vector) {
+        const Sirit::Id match = module_.OpIEqual(T(Basic::Bool), format, ConstU32(u32(value)));
+        result = module_.OpSelect(T(Basic::F32), match, component(vector), result);
+    };
+    select(::Gcn::ShaderExportFormat::ABGR_UNORM16,
+           module_.OpUnpackUnorm2x16(Vec(T(Basic::F32), 2), word));
+    select(::Gcn::ShaderExportFormat::ABGR_SNORM16,
+           module_.OpUnpackSnorm2x16(Vec(T(Basic::F32), 2), word));
+    return result;
 }
 
 bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
@@ -1113,17 +1156,21 @@ Sirit::Id Builder::SwizzledComponent(const std::array<Sirit::Id, 4>& components,
 }
 
 Sirit::Id Builder::SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compressed) {
+    const Sirit::Id format = SpecConstantU32(Shader::AbiV2::ColorExportFormatSpecId(mrt));
     if (compressed) {
-        // A compressed export writes whole 16-bit pairs (R,G and B,A); format ABGR_FP16 keeps
-        // all four, and the gate refuses the other compressed formats.
-        return ConstBool(source < 2 ? (exp_mask & 1) != 0 : (exp_mask & 4) != 0);
+        // A compressed export writes whole 16-bit pairs (R,G and B,A); the format selects the
+        // unpack (half, unorm or snorm, UnpackColor16), and Zero writes nothing.
+        const bool pair = source < 2 ? (exp_mask & 1) != 0 : (exp_mask & 4) != 0;
+        return module_.OpLogicalAnd(
+            T(Basic::Bool), ConstBool(pair),
+            module_.OpINotEqual(T(Basic::Bool), format,
+                                ConstU32(u32(::Gcn::ShaderExportFormat::Zero))));
     }
     if (((exp_mask >> source) & 1) == 0) {
         return ConstBool(false);
     }
     // An uncompressed export keeps the components its format names (frontend export.cpp
     // ExportedComponents). The format is draw state: one module serves every 32-bit target.
-    const Sirit::Id format = SpecConstantU32(Shader::AbiV2::ColorExportFormatSpecId(mrt));
     Sirit::Id present = ConstBool(false);
     for (const auto& [value, mask] :
          {std::pair{u32(::Gcn::ShaderExportFormat::R_32), 0x1u},
@@ -1238,18 +1285,19 @@ bool Builder::EmitExport(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                                             ConstF32(0.0f)};
         if (compressed) {
             // A compressed export writes whole 16-bit pairs: src0 is R,G and src1 is B,A. The
-            // pair is unpacked to the four float components and the colour buffer's swizzle
-            // orders the destinations, exactly as the old frontend's ExportComponents path.
+            // pair is unpacked by the target's export format (half, unorm or snorm) and the
+            // colour buffer's swizzle orders the destinations, exactly as the old frontend's
+            // ExportComponents path.
             if ((mem.exp_en & 1) != 0) {
                 const Sirit::Id pair = component(0);
-                components[0] = UnpackHalf(pair, false);
-                components[1] = UnpackHalf(pair, true);
+                components[0] = UnpackColor16(pair, false, target);
+                components[1] = UnpackColor16(pair, true, target);
                 data += 1;
             }
             if ((mem.exp_en & 4) != 0) {
                 const Sirit::Id pair = component(0);
-                components[2] = UnpackHalf(pair, false);
-                components[3] = UnpackHalf(pair, true);
+                components[2] = UnpackColor16(pair, false, target);
+                components[3] = UnpackColor16(pair, true, target);
             }
         } else {
             for (u32 c = 0; c < 4; ++c) {

@@ -76,12 +76,14 @@ struct DwordSource {
     u32 offset = 0;
     u64 value = 0; ///< immediate bits, so two constant descriptors do not merge
     u32 modified = 0; ///< and/or post operations applied to this dword
+    u32 benign_ops = 0; ///< of `modified`, the recognized S# dword 0 edits (SamplerEdit bits)
     u64 patch = 0;    ///< hash of those operations (different masks are different resources)
     bool table = false; ///< root is a constant-table pointer (binding 16384 + root)
 
     [[nodiscard]] bool operator==(const DwordSource& other) const noexcept {
         return kind == other.kind && root == other.root && offset == other.offset &&
-               value == other.value && modified == other.modified && patch == other.patch &&
+               value == other.value && modified == other.modified &&
+               benign_ops == other.benign_ops && patch == other.patch &&
                table == other.table;
     }
 };

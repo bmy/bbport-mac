@@ -985,7 +985,8 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
             break;
         case Op::Pack2xF16:
             for (u32 lane = 0; lane < WaveLanes; ++lane) {
-                result.lanes[lane] = (get(0, lane) & 0xffff) | ((get(1, lane) & 0xffff) << 16);
+                result.lanes[lane] = u32(FloatToHalf(AsF32(get(0, lane)), true)) |
+                                     (u32(FloatToHalf(AsF32(get(1, lane)), true)) << 16);
             }
             break;
         case Op::UnpackF16:

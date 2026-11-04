@@ -351,18 +351,25 @@ Sirit::Id Builder::PushData() {
     if (push_data_var_.value == 0) {
         const Sirit::Id f32_type = T(Basic::F32);
         const Sirit::Id u32_type = T(Basic::U32);
-        // The runtime's Shader::PushData: the viewport's offset and scale first, then (past the
-        // user data and the buffer offsets) motion_param at byte 120. The old backend declares
-        // the whole struct; this block names the members a vertex module reads, so its size
-        // stops at the last one (124 bytes of the range's 128).
-        const std::array<Sirit::Id, 5> members{f32_type, f32_type, f32_type, f32_type, u32_type};
+        // The runtime's Shader::PushData: the viewport's offset and scale first, then the user
+        // data (bytes 16..79, not read here), the buffer offsets (byte 80: Shader::NUM_BUFFERS
+        // bytes, read as the ten dwords they are), then motion_param at byte 120. The old
+        // backend declares the whole struct in its own layout; this block names the members a
+        // v2 module reads, so its size stops at the last one (124 bytes of the range's 128).
+        // Members are in offset order: a Block's offsets must increase.
+        const Sirit::Id offsets = module_.TypeArray(u32_type, ConstU32(BufferOffsetDwords));
+        // An array inside a Block needs an explicit layout element width for validation.
+        module_.Decorate(offsets, spv::Decoration::ArrayStride, 4u);
+        const std::array<Sirit::Id, 6> members{f32_type, f32_type, f32_type, f32_type, offsets,
+                                               u32_type};
         const Sirit::Id block = module_.TypeStruct(std::span<const Sirit::Id>(members));
         module_.Decorate(block, spv::Decoration::Block);
         module_.Name(block, "PushData");
         for (u32 i = 0; i < 4; ++i) {
             module_.MemberDecorate(block, i, spv::Decoration::Offset, 4u * i);
         }
-        module_.MemberDecorate(block, 4, spv::Decoration::Offset, 120u);
+        module_.MemberDecorate(block, 4, spv::Decoration::Offset, 80u);
+        module_.MemberDecorate(block, 5, spv::Decoration::Offset, 120u);
         push_data_var_ = module_.AddGlobalVariable(Ptr(spv::StorageClass::PushConstant, block),
                                                    spv::StorageClass::PushConstant);
         module_.Name(push_data_var_, "push_data");
@@ -382,8 +389,20 @@ Sirit::Id Builder::ViewportPushValue(u32 index) {
 Sirit::Id Builder::MotionParam() {
     const Sirit::Id pointer = module_.OpAccessChain(Ptr(spv::StorageClass::PushConstant,
                                                         T(Basic::U32)),
-                                                    PushData(), ConstU32(4));
+                                                    PushData(), ConstU32(5));
     return module_.OpLoad(T(Basic::U32), pointer);
+}
+
+Sirit::Id Builder::BufferOffset(u32 slot) {
+    // Shader::PushData::buf_offsets[slot]: the bytes below the storage alignment the descriptor
+    // could not express (the binder binds aligned down, the old backend adds the rest here too).
+    // The member is ten dwords; four byte offsets share one, so take the dword and shift.
+    const Sirit::Id word = module_.OpAccessChain(Ptr(spv::StorageClass::PushConstant,
+                                                     T(Basic::U32)),
+                                                 PushData(), ConstU32(4u), ConstU32(slot / 4u));
+    const Sirit::Id loaded = module_.OpLoad(T(Basic::U32), word);
+    const Sirit::Id shift = ConstU32((slot % 4u) * 8u);
+    return module_.OpBitFieldUExtract(T(Basic::U32), loaded, shift, ConstU32(8u));
 }
 
 void Builder::EmitUiEdgeStretch() {

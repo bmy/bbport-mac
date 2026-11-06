@@ -128,20 +128,95 @@ Sirit::Id Builder::LoadSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
         T(Basic::U32), module_.OpShiftRightLogical(T(Basic::U32), word, shift), ConstU32(mask));
 }
 
+bool Builder::BeginExecGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id& merge,
+                             Sirit::Id* body_out, Sirit::Id* from_out) {
+    merge = {};
+    if (from_out != nullptr) {
+        *from_out = {};
+    }
+    if (mem.exec_arg == Ir::NoArg) {
+        return true;
+    }
+    if (mem.exec_arg >= inst.args.size()) {
+        return Fail("exec_mask", "buffer store without an EXEC operand");
+    }
+    if (current_block_ == Ir::NoBlock) {
+        return Fail("exec_mask", "divergent store outside a block");
+    }
+    const Ir::Block& block = program_.blocks[current_block_];
+    if (IsLoopHeader(block.cfg_block)) {
+        // The merge label becomes the block's predecessor in its successors' phis, so a guard
+        // in a loop header would move OpLoopMerge out of the header. Refuse rather than leave a
+        // store that writes for the whole wave.
+        return Fail("exec_mask", "divergent store in a loop header");
+    }
+    const Sirit::Id exec = AsU64(Value(inst.args[mem.exec_arg]));
+    const Sirit::Id lane = module_.OpUConvert(T(Basic::U64), SubgroupLane());
+    const Sirit::Id bit = module_.OpBitwiseAnd(
+        T(Basic::U64),
+        module_.OpShiftRightLogical(T(Basic::U64), exec, lane), ConstU64(1));
+    const Sirit::Id active = module_.OpINotEqual(T(Basic::Bool), bit, ConstU64(0));
+    // The lane's branch goes from the label the block is at now: the CFG label, or the merge of
+    // an earlier guard in the same block.
+    if (from_out != nullptr) {
+        *from_out = block_exit_labels_[current_block_].value != 0
+                        ? block_exit_labels_[current_block_]
+                        : CfgLabel(block.cfg_block);
+    }
+    const Sirit::Id body{module_.OpLabel()};
+    if (body_out != nullptr) {
+        *body_out = body;
+    }
+    merge = module_.OpLabel();
+    module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+    module_.OpBranchConditional(active, body, merge);
+    module_.AddLabel(body);
+    block_exit_labels_[current_block_] = merge;
+    return true;
+}
+
+void Builder::EndExecGuard(Sirit::Id merge) {
+    if (merge.value != 0) {
+        module_.OpBranch(merge);
+        module_.AddLabel(merge);
+    }
+}
+
+Sirit::Id Builder::EndExecGuardValue(Sirit::Id merge, Sirit::Id body, Sirit::Id from,
+                                     Sirit::Id value) {
+    if (merge.value == 0) {
+        return value;
+    }
+    module_.OpBranch(merge);
+    module_.AddLabel(merge);
+    // A lane outside EXEC never ran the atomic; zero is the defined stand-in for its result
+    // (the IR only uses the old value of a lane the instruction executed).
+    return module_.OpPhi(T(Basic::U32), value, body, ConstU32(0), from);
+}
+
 void Builder::StoreBufferDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                Sirit::Id byte_address, Sirit::Id value) {
+    Sirit::Id merge{};
+    if (!BeginExecGuard(inst, mem, merge)) {
+        return;
+    }
     const Sirit::Id buffer = BufferForMem(inst, mem);
     const Sirit::Id index =
         module_.OpShiftRightLogical(T(Basic::U32), byte_address, ConstU32(2));
     const Sirit::Id pointer = module_.OpAccessChain(
         Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), buffer, ConstU32(0), index);
     module_.OpStore(pointer, AsU32(value));
+    EndExecGuard(merge);
 }
 
 void Builder::StoreSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
                             Sirit::Id byte_address, u32 bytes, Sirit::Id value) {
     if (bytes >= 4) {
         StoreBufferDword(inst, mem, byte_address, value);
+        return;
+    }
+    Sirit::Id merge{};
+    if (!BeginExecGuard(inst, mem, merge)) {
         return;
     }
     // A view of the binding with the element width of the store: the byte/halfword written by
@@ -155,6 +230,7 @@ void Builder::StoreSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
         module_.OpAccessChain(Ptr(spv::StorageClass::StorageBuffer, element), buffer,
                               ConstU32(0), index);
     module_.OpStore(pointer, module_.OpUConvert(element, AsU32(value)));
+    EndExecGuard(merge);
 }
 
 Sirit::Id Builder::ReadComponentConversion(Sirit::Id value, Gcn::NumberConversion conversion) {
@@ -365,8 +441,7 @@ bool Builder::EmitFormattedBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& m
     }
     const Sirit::Id address = BufferAddress(inst, mem);
     const auto word_at = [&](u32 word) {
-        return word == 0 ? address
-                         : module_.OpIAdd(T(Basic::U32), address, ConstU32(word * 4));
+        return word == 0 ? address : AddU32(address, ConstU32(word * 4));
     };
     const auto field = [&](Sirit::Id word, u32 component, bool sign) {
         return module_.OpBitFieldUExtract(
@@ -563,8 +638,7 @@ bool Builder::EmitFormattedBufferStore(const Ir::Inst& inst, const Ir::MemInfo& 
     }
     const Sirit::Id address = BufferAddress(inst, mem);
     const auto word_at = [&](u32 word) {
-        return word == 0 ? address
-                         : module_.OpIAdd(T(Basic::U32), address, ConstU32(word * 4));
+        return word == 0 ? address : AddU32(address, ConstU32(word * 4));
     };
 
     // The instruction's data words, padded with zero as the old path's vec4 is.

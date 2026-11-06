@@ -4,6 +4,7 @@
 // binding = plan slot for every buffer, image and sampler. SGPR entry values come from a
 // storage buffer at the reserved binding 65535; it is not a plan resource and only stands in for
 // the draw-time user-data record until step 6 writes the real table.
+#include "shader/abi_v2/bindings.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -56,7 +57,8 @@ Sirit::Id Builder::BufferElementVar(u32 slot, u32 bytes) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::StorageBuffer);
     module_.Name(var, "resource_" + std::to_string(slot) + (bytes == 1 ? "_u8" : "_u16"));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, slot + resource_binding_base_);
+    module_.Decorate(var, spv::Decoration::Binding,
+                     ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
     vars[slot] = var;
     return var;
 }
@@ -71,7 +73,8 @@ Sirit::Id Builder::ConstantVar(u32 root) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::StorageBuffer);
     module_.Name(var, "constant_table_" + std::to_string(key));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, 16384u + key);
+    module_.Decorate(var, spv::Decoration::Binding,
+                     ::Shader::AbiV2::ConstantTableBinding(stage_ == Stage::Vertex, key));
     constant_vars_.emplace(key, var);
     return var;
 }
@@ -179,7 +182,8 @@ Sirit::Id Builder::BufferVar(u32 slot) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::StorageBuffer);
     module_.Name(var, "resource_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, slot + resource_binding_base_);
+    module_.Decorate(var, spv::Decoration::Binding,
+                     ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
     buffer_vars_[slot] = var;
     return var;
 }
@@ -231,8 +235,10 @@ Sirit::Id Builder::ImageType(const Plan::Resource& resource) {
     const u32 depth = !storage && (resource.usage & Plan::UsageCompare) != 0 ? 1u : 0u;
     return module_.TypeImage(T(Basic::F32), spv::Dim::Dim2D, depth, arrayed, false,
                              storage ? 2 : 1,
-                             storage ? spv::ImageFormat::Rgba32f
-                                     : spv::ImageFormat::Unknown);
+                             // A storage image is declared format-less: the guest T# format is
+                             // per dispatch and the binder's view carries it (as the old
+                             // backend's ImageFormat::Unknown for non-atomic storage images).
+                             spv::ImageFormat::Unknown);
 }
 
 Sirit::Id Builder::ImageVar(u32 slot) {
@@ -248,7 +254,8 @@ Sirit::Id Builder::ImageVar(u32 slot) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::UniformConstant);
     module_.Name(var, "image_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, slot + resource_binding_base_);
+    module_.Decorate(var, spv::Decoration::Binding,
+                     ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
     image_vars_[slot] = var;
     image_storage_[slot] =
         (resource.usage & Plan::UsageStore) != 0 &&
@@ -270,7 +277,8 @@ Sirit::Id Builder::SamplerVar(u32 slot) {
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::UniformConstant);
     module_.Name(var, "sampler_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-    module_.Decorate(var, spv::Decoration::Binding, slot + resource_binding_base_);
+    module_.Decorate(var, spv::Decoration::Binding,
+                     ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
     sampler_vars_[slot] = var;
     return var;
 }

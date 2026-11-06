@@ -52,6 +52,14 @@ void Emitter::EmitExportInst(const GcnV2::Inst& inst) {
     for (const u32 code : data_codes) {
         args.push_back(ReadVgprDword(*this, code));
     }
+    if (exp.vm) {
+        // VM makes the export valid only for lanes inside EXEC; the old frontend discards the
+        // others at the instruction (frontend/translate/export.cpp:211). The stage is not known
+        // here, so the mask travels with the node and the SPIR-V builder decides whether the
+        // discard applies (fragments only).
+        info.exec_arg = u8(args.size());
+        args.push_back(Exec());
+    }
     AddMemoryVoid(inst, info, args);
 }
 

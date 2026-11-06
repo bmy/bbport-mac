@@ -10,14 +10,6 @@
 
 namespace GcnV2 {
 
-bool ValidationAvailable() {
-#ifdef BB_HAVE_SPIRV_TOOLS
-    return true;
-#else
-    return false;
-#endif
-}
-
 bool ValidateModule(std::span<const u32> words, std::string& message) {
 #ifdef BB_HAVE_SPIRV_TOOLS
     spv_context context = spvContextCreate(SPV_ENV_VULKAN_1_1);

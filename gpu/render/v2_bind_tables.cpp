@@ -31,6 +31,26 @@ void NoteUnreadable(VAddr address, u32 bytes) {
 
 } // namespace
 
+void Snapshot(VAddr address, u32 bytes, std::span<u32> out) {
+    address &= AddressMask;
+    const u32 words = bytes / sizeof(u32);
+    if (address != 0 && runtime_memory_is_mapped(address, bytes)) {
+        std::memcpy(out.data(), reinterpret_cast<const void*>(address), bytes);
+        return;
+    }
+    // Word by word, like the walker's per-load fault handling: mapped words are copied, the
+    // others read as zero. A null or stale table pointer therefore yields the same zeros the
+    // old path's handler supplies, not a host fault.
+    for (u32 i = 0; i < words; ++i) {
+        u32 value = 0;
+        const VAddr word = address + VAddr(i) * sizeof(u32);
+        if (word != 0 && runtime_memory_is_mapped(word, sizeof(value))) {
+            std::memcpy(&value, reinterpret_cast<const void*>(word), sizeof(value));
+        }
+        out[i] = value;
+    }
+}
+
 bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> flat,
              std::array<u32, 8>& dwords) {
     // All table words of one descriptor are addressed through the same SGPR pair; a descriptor

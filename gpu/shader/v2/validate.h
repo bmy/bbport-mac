@@ -12,10 +12,6 @@
 
 namespace GcnV2 {
 
-/// False in a build without SPIRV-Tools (the Windows cross-build): ValidateModule then returns
-/// false with "SPIRV-Tools is not linked", which means "not checked", not "invalid".
-[[nodiscard]] bool ValidationAvailable();
-
 [[nodiscard]] bool ValidateModule(std::span<const u32> words, std::string& message);
 
 } // namespace GcnV2

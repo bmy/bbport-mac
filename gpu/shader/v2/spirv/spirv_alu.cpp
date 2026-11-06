@@ -258,6 +258,12 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         if (inst.op == Ir::Op::FSub) id = module_.OpFSub(type, arg(0), arg(1));
         if (inst.op == Ir::Op::FMul) id = module_.OpFMul(type, arg(0), arg(1));
         if (inst.op == Ir::Op::FFma) id = module_.OpFma(type, arg(0), arg(1), arg(2));
+        // The old backend decorates every FPAdd/FPMul/FPSub/FPDiv/FPFma with NoContraction
+        // (emit_spirv_floating_point.cpp): a V_MAD_F32 is two GCN instructions that must not be
+        // fused by the host compiler, or the result differs in the last bit. The v2 modules had
+        // no decoration, so RADV was free to contract them; in inFAMOUS's iterative particle
+        // compute that ULP difference grew into diverging buffers.
+        module_.Decorate(id, spv::Decoration::NoContraction);
         return set(id);
     }
     case Ir::Op::FMin:
@@ -318,8 +324,17 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         }
         case Ir::Op::FRsqrt: return set(module_.OpInverseSqrt(type, x));
         case Ir::Op::FSqrt: return set(module_.OpSqrt(type, x));
-        case Ir::Op::FSin: return set(module_.OpSin(type, x));
-        default: return set(module_.OpCos(type, x));
+        case Ir::Op::FSin:
+        case Ir::Op::FCos: {
+            // GCN's V_SIN/V_COS take revolutions: the old frontend multiplies by 2π before the
+            // instruction (EmitFPSin/EmitFPCos in emit_spirv_floating_point.cpp). Without the
+            // same multiply the module computes a different function; inFAMOUS cs 58652d72
+            // feeds the result into fract(x*x*0.875969) and the particle positions diverged.
+            const Sirit::Id turns = module_.OpFMul(type, ConstF32(6.28318548f), x);
+            return set(inst.op == Ir::Op::FSin ? module_.OpSin(type, turns)
+                                               : module_.OpCos(type, turns));
+        }
+        default: return Fail("alu_op", Ir::OpName(inst.op));
         }
     }
     case Ir::Op::FLdexp: {
@@ -736,41 +751,21 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     }
     case Ir::Op::PackNormU16: {
         if (!need(2)) return false;
-        const auto pack = [&](Sirit::Id value) {
-            Sirit::Id f = AsF32(value);
-            f = module_.OpFMax(T(Basic::F32), f, ConstF32(0.0f));
-            f = module_.OpFMin(T(Basic::F32), f, ConstF32(1.0f));
-            f = module_.OpFMul(T(Basic::F32), f, ConstF32(65535.0f));
-            f = module_.OpFAdd(T(Basic::F32), f, ConstF32(0.5f));
-            // OpUConvert requires a different width; ConvertFToU already yields U32.
-            return module_.OpConvertFToU(T(Basic::U32), f);
-        };
-        const Sirit::Id low = module_.OpUConvert(T(Basic::U16), pack(arg(0)));
-        const Sirit::Id high = module_.OpShiftLeftLogical(
-            T(Basic::U32), module_.OpUConvert(T(Basic::U32), module_.OpUConvert(T(Basic::U16),
-                                                                                pack(arg(1)))),
-            ConstU32(16));
-        return set(module_.OpBitwiseOr(T(Basic::U32),
-                                       module_.OpUConvert(T(Basic::U32), low), high));
+        // The old backend lowers Pack2x16(Unorm) to GLSL.std.450 OpPackUnorm2x16. The same
+        // instruction is the only way to get the identical rounding (a hand-written
+        // clamp/scale/truncate differs on ties and NaN handling).
+        const std::vector<Sirit::Id> values{AsF32(arg(0)), AsF32(arg(1))};
+        const Sirit::Id pair =
+            module_.OpCompositeConstruct(Vec(T(Basic::F32), 2), values);
+        return set(module_.OpPackUnorm2x16(T(Basic::U32), pair));
     }
     case Ir::Op::PackNormI16: {
         if (!need(2)) return false;
-        const auto pack = [&](Sirit::Id value) {
-            Sirit::Id f = AsF32(value);
-            f = module_.OpFMax(T(Basic::F32), f, ConstF32(-1.0f));
-            f = module_.OpFMin(T(Basic::F32), f, ConstF32(1.0f));
-            const Sirit::Id negative =
-                module_.OpFOrdLessThan(T(Basic::Bool), f, ConstF32(0.0f));
-            const Sirit::Id scale = module_.OpSelect(T(Basic::F32), negative, ConstF32(32768.0f),
-                                                     ConstF32(32767.0f));
-            const Sirit::Id scaled = module_.OpFMul(T(Basic::F32), f, scale);
-            const Sirit::Id integer = module_.OpConvertFToS(T(Basic::I32), scaled);
-            return module_.OpBitcast(T(Basic::U16), module_.OpSConvert(T(Basic::I16), integer));
-        };
-        const Sirit::Id low = module_.OpUConvert(T(Basic::U32), pack(arg(0)));
-        const Sirit::Id high = module_.OpShiftLeftLogical(
-            T(Basic::U32), module_.OpUConvert(T(Basic::U32), pack(arg(1))), ConstU32(16));
-        return set(module_.OpBitwiseOr(T(Basic::U32), low, high));
+        // As above: the old backend emits OpPackSnorm2x16.
+        const std::vector<Sirit::Id> values{AsF32(arg(0)), AsF32(arg(1))};
+        const Sirit::Id pair =
+            module_.OpCompositeConstruct(Vec(T(Basic::F32), 2), values);
+        return set(module_.OpPackSnorm2x16(T(Basic::U32), pair));
     }
     case Ir::Op::PackU16: {
         if (!need(2)) return false;
@@ -795,11 +790,14 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     }
     case Ir::Op::PackU8: {
         if (!need(3)) return false;
-        Sirit::Id f = AsF32(arg(0));
-        f = module_.OpFMax(T(Basic::F32), f, ConstF32(0.0f));
-        f = module_.OpFMin(T(Basic::F32), f, ConstF32(255.0f));
-        f = module_.OpSelect(T(Basic::F32), module_.OpIsNan(T(Basic::Bool), f), ConstF32(0.0f), f);
-        f = module_.OpFAdd(T(Basic::F32), f, ConstF32(0.5f));
+        // The old frontend rounds first, clamps, and only then replaces a NaN source with 0
+        // (vector_alu_ops.cpp, V_CVT_PK_U8_F32). Adding 0.5 and truncating is not the same:
+        // an exact tie rounds up there and to even here.
+        const Sirit::Id source = AsF32(arg(0));
+        Sirit::Id f = module_.OpRoundEven(T(Basic::F32), source);
+        f = module_.OpFClamp(T(Basic::F32), f, ConstF32(0.0f), ConstF32(255.0f));
+        f = module_.OpSelect(T(Basic::F32), module_.OpIsNan(T(Basic::Bool), source),
+                             ConstF32(0.0f), f);
         const Sirit::Id byte =
             module_.OpBitwiseAnd(T(Basic::U32),
                                  module_.OpConvertFToU(T(Basic::U32), f), ConstU32(0xFF));

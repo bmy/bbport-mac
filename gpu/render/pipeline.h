@@ -20,8 +20,6 @@
 #include "shader/frontend/fetch_shader.h"
 #include "shader/profile.h"
 #include "render/shader_v2.h"
-#include "render/shader_v2.h"
-#include "render/shader_v2.h"
 #include "shader/runtime_info.h"
 #include "vulkan/vk_common.h"
 
@@ -213,6 +211,10 @@ public:
         std::vector<u32> tcs{};
         std::vector<u32> tes{};
         std::vector<u32> fragment{};
+        /// BB_SHADER_V2: per v2 stage, the old permutation hash (ShaderMeta) its selection came
+        /// from. The module is keyed by the v2 stage hash; preloading needs the old program for
+        /// the rasterizer's fetch/vertex-input state.
+        std::array<u64, MaxShaderStages> v2_backing{};
 
         void Serialize(Serialization::Archive& ar) const;
         bool Deserialize(Serialization::Archive& ar);

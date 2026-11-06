@@ -30,13 +30,7 @@ ExportMapFromRuntimeInfo(const Shader::RuntimeInfo& runtime_info);
 /// Runs the v2 pipeline for `code` and counts the result. The export map comes from
 /// `runtime_info` (the draw being compiled); the module is never used. Called once per
 /// compiled program (info.pgm_hash) under BB_SHADER_V2=shadow.
-///
-/// `subgroup_size` is the wave the runtime would create the pipeline with: 64 when
-/// VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{64} applies (render/pipeline.cpp's
-/// Wave64), otherwise the device's default. GCN lane masks are 64-bit, so v2 refuses anything
-/// else (NVIDIA wave32) and the refusal is counted instead of translating a module that could
-/// not be bound.
 void Try(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
-         std::span<const u32> code, u32 subgroup_size);
+         std::span<const u32> code);
 
 } // namespace Vulkan::ShaderV2Shadow

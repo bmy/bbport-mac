@@ -97,8 +97,8 @@ struct MemInfo {
     u8 size = 0;       ///< element size in bytes (1/2/4/8), 0 when not meaningful
     u8 address_arg = NoArg;
     u8 address_words = 0; ///< consecutive address VGPRs starting at `address_arg`
-    u8 exec_arg = NoArg;  ///< wave EXEC mask (u64) at an append/consume
-    u8 index_arg = NoArg; ///< the second VGPR of an offen+idxen buffer address
+    u8 exec_arg = NoArg;  ///< wave EXEC mask (u64); read only in a divergent block
+    u8 index_arg = NoArg; ///< the index VGPR of a buffer address (VADDR when idxen is set)
     u8 offset_arg = NoArg; ///< runtime SMRD offset in bytes (absent when immediate)
     u8 soffset_arg = NoArg; ///< MUBUF scalar offset (bytes)
     u8 resource_arg = NoArg;
@@ -110,6 +110,7 @@ struct MemInfo {
     u8 ds_offset1 = 0; ///< DS offset of the second address (dual forms)
     u16 ds_offset = 0; ///< {offset1, offset0} for the non-dual forms
     u8 interp_mode = 0; ///< 0 P1, 1 P2, 2 MOV
+    u8 interp_source = 0; ///< VGPR of the P1/P2 barycentric operand (the qualifier's source)
     u8 attr = 0;        ///< VINTRP attribute, EXP target
     u8 chan = 0;        ///< VINTRP channel
     u8 exp_en = 0;

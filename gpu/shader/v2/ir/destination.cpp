@@ -77,21 +77,48 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
     };
 
     switch (operand.field) {
-    case OperandField::ScalarGPR:
-    case OperandField::VectorGPR: {
-        const VarKind kind = operand.field == OperandField::ScalarGPR ? VarKind::Sgpr
-                                                                     : VarKind::Vgpr;
-        const u32 var = VariableId(kind, operand.code);
+    case OperandField::ScalarGPR: {
+        const u32 var = VariableId(VarKind::Sgpr, operand.code);
         if (wide) {
             const u32 raw = store64(value);
-            const u32 lo = Emit(Op::Lo32, Type::B32, VariableUniform(var), {raw});
-            const u32 hi = Emit(Op::Hi32, Type::B32, VariableUniform(var), {raw});
+            const u32 lo = Emit(Op::Lo32, Type::B32, true, {raw});
+            const u32 hi = Emit(Op::Hi32, Type::B32, true, {raw});
             DefineVar(var, lo);
-            if (operand.code + 1 < (kind == VarKind::Sgpr ? SgprCount : VgprCount)) {
-                DefineVar(VariableId(kind, operand.code + 1), hi);
+            if (operand.code + 1 < SgprCount) {
+                DefineVar(VariableId(VarKind::Sgpr, operand.code + 1), hi);
             }
         } else {
             DefineVar(var, store32(value));
+        }
+        break;
+    }
+    case OperandField::VectorGPR: {
+        const u32 var = VariableId(VarKind::Vgpr, operand.code);
+        // EXEC masks the writeback of a vector instruction: a lane outside the current mask
+        // keeps the register's previous value. The structured branch around a saveexec is
+        // uniform (EXEC is wave-wide), so without the select every invocation would take the
+        // value the active lanes computed. The CFG analysis is a may-analysis: it can mark a
+        // block whose EXEC is full (the select then passes the new value through), while a
+        // block it leaves uniform has no EXEC narrowing on any path.
+        const bool masked = block != nullptr && block->divergent;
+        const u32 exec = masked ? Exec() : NoValue;
+        const auto define_word = [&](u32 word_var, u32 word) {
+            if (masked) {
+                word = Emit(Op::LaneSelect, program.Value(word).type, false,
+                            {exec, word, ValueOfVar(word_var)});
+            }
+            DefineVar(word_var, word);
+        };
+        if (wide) {
+            const u32 raw = store64(value);
+            const u32 lo = Emit(Op::Lo32, Type::B32, false, {raw});
+            const u32 hi = Emit(Op::Hi32, Type::B32, false, {raw});
+            define_word(var, lo);
+            if (operand.code + 1 < VgprCount) {
+                define_word(VariableId(VarKind::Vgpr, operand.code + 1), hi);
+            }
+        } else {
+            define_word(var, store32(value));
         }
         break;
     }

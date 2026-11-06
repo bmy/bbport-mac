@@ -101,7 +101,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (244)
+## Tuning (245)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -292,6 +292,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
 | `BB_PROMOTE_MB_PER_FRAME` | =N (0 none; default 32 on cards up to 4 GiB, else 256): VRAM copies per frame |
+| `BB_RANGE_GENERATIONS` | with BB_SHADER_V2=on: =0 makes v2 texture memos expire with any image registered anywhere instead of over their own memory |
 | `BB_READBACKS` | =0 / 1 / 2: GPU readbacks off / relaxed (default) / precise |
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
@@ -352,7 +353,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORK_RETIRED` | =0: the recording thread and fences do not wait for retired work |
 
-## Diagnostics (300)
+## Diagnostics (309)
 
 Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame time; none is meant for playing.
 
@@ -603,13 +604,20 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_SEQUENCE_DUMP_COUNT` | =N (default 16): images per BB_SEQUENCE_DUMP_TRIGGER |
 | `BB_SEQUENCE_DUMP_TRIGGER` | =file: creating it saves the next images shown (frame generation checks) |
 | `BB_SHADER_CAPTURE` | =dir: shader inputs captured there |
-| `BB_SHADER_V2` | =shadow: every compiled program is also translated by the v2 translator and validated (the module is not used; off by default, wave64 only). =on: accepted vs/fs pairs draw through the v2 modules. =verify: as on, and every v2 draw is also drawn by the old pipeline into a scratch target and compared on the host (use `BB_UPSCALER=none`). The shader recipe import translates most programs in a worker process, so set `BB_PIPELINE_CACHE=0` to shadow everything the game compiles itself |
-| `BB_SHADER_V2_ALLOW` | =all or a comma-separated list of program hashes: with `BB_SHADER_V2=on`, only those programs' stages may use the v2 modules (unset: every v2 program the gate accepts) |
+| `BB_SHADER_V2` | opt-in (off by default): =shadow: every compiled program is also translated by the v2 translator and validated (the module is not used; wave64 only). =on: accepted vs/fs pairs (and compute dispatches) draw through the v2 modules; `BB_SHADER_V2_ALLOW=all` (or a hash list) chooses the programs. =verify: as on, and every v2 draw is also drawn by the old pipeline into a scratch target and compared on the host (use `BB_UPSCALER=none`). The shader recipe import translates most programs in a worker process, so set `BB_PIPELINE_CACHE=0` to shadow everything the game compiles itself |
+| `BB_SHADER_V2_ALLOW` | =all or a comma-separated list of program hashes: with `BB_SHADER_V2=on`, only those programs' stages may use the v2 modules (unset: nothing allowed; `=all` lets every program the gate accepts) |
+| `BB_SHADER_V2_BUFFER` | =0 (with `BB_SHADER_V2=on`/`verify`): keep read-only V# buffers on the old path (default on: the v2 binder takes them) |
+| `BB_SHADER_V2_BUFFER_LOG` | =program hash/all (with `BB_SHADER_V2=on`/`verify`): print the V# a v2 module binds reads (once per program, bounded) |
+| `BB_SHADER_V2_COMPUTE` | =0 (with `BB_SHADER_V2=on`): keep compute dispatches on the old pipeline (default on for games whose profile allows it); =1 forces them even where the profile refuses them (bisection) |
+| `BB_SHADER_V2_DENY` | =hash,... (with `BB_SHADER_V2=on`/`verify`): replaces the built-in Bloodborne denylist (empty in this port; retest a subset); =none: nothing refused |
+| `BB_SHADER_V2_SPIRV_DUMP` | =dir (with `BB_SHADER_V2=on`/`verify`/`shadow`): write every generated v2 module there as v2_<hash>_<stage>.spv for spirv-dis |
+| `BB_SHADER_V2_TABLE_LIVE` | =1 (experiment, off): a v2 module's buffer table is bound through the buffer cache at draw time instead of the CPU snapshot, so a GPU writer earlier in the command buffer is visible |
 | `BB_SHADER_V2_VERIFY_CONTROL` | =1 (with `BB_SHADER_V2=verify`): both scratch passes use the old pipeline (a harness control: the comparison must report zero differences) |
 | `BB_SHADER_V2_VERIFY_DUMP` | =1 (with `BB_SHADER_V2=verify`): print the first differing texels of a compared draw |
 | `BB_SHADER_V2_VERIFY_FRAMES` | =N (default 1, with `BB_SHADER_V2=verify`): print the per-program comparison summary every N frames |
 | `BB_SKIP_PS` | =hash,...: draws with these pixel shaders left out |
 | `BB_SLOW_BIND_LOG` | =microseconds: image memory binds slower than this |
+| `BB_SPEC_CONST` | =1: color-export state passed as Vulkan specialization constants (one module per program; new cache version) |
 | `BB_SPEC_MATCH_CHECK` | set: the built specialization must find the same one |
 | `BB_STALL_REPORT` | =0: no report when the queues stop making progress |
 | `BB_STALL_THREADS` | =0: a stall report covers the command thread only |
@@ -642,6 +650,8 @@ Logs, dumps, traces, probes and experiments, for finding bugs. Most cost frame t
 | `BB_UI_TRACE` | set: draws of frames that ended without the output-size UI |
 | `BB_UI_TRIGGER_VS` | =hex hash: the vertex shader that starts the UI phase |
 | `BB_UPSCALE_BEFORE_CS` | =hex hash: upscale before that compute shader |
+| `BB_V2_SET_CENSUS` | =1: count how often a v2 draw binds the same descriptor set as the previous draw of its stages (T#/S# words, V# with generations, user data), and print a summary every 65536 v2 draws |
+| `BB_V2_SET_SKIP` | =1: (default off) an identical set of the previous draw reuses its descriptor writes and only the stage's user data and flat record are refreshed |
 | `BB_VERTEX_IN_PLACE` | =1: vertex data bound in place per frame, by why it has no VRAM copy, and what draws read of it (log lines) |
 | `BB_VK_MARKERS` | =1: the game's debug labels as Vulkan markers |
 | `BB_VK_VALIDATION` | =1: Vulkan validation layers |

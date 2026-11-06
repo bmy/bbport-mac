@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,12 +28,15 @@
 #include "buffers/buffer_cache.h"
 #include "common/alignment.h"
 #include "common/hash.h"
+#include "games/game_profile.h"
 #include "gcn/formats.h"
 #include "gcn/regs_shader.h"
 #include "gcn/sharps.h"
 #include "render/pipeline_cache.h"
 #include "render/raster_internal.h"
 #include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
+#include "shader/abi_v2/bindings.h"
 #include "shader/info.h"
 #include "shader/v2/pipeline.h"
 #include "shader/v2/validate.h"
@@ -54,13 +58,14 @@ struct Stats {
     std::chrono::steady_clock::time_point rate_time = std::chrono::steady_clock::now();
     std::mutex mutex;
     std::map<std::string, u64> reasons; ///< refused programs by reason, once each
-    bool registered = false;
 };
 
 Stats& State() {
     static Stats stats;
     return stats;
 }
+
+void PrintProgramsLocked(); // after the module cache: its per-program dispatch counts
 
 void PrintSummaryLocked() {
     Stats& s = State();
@@ -73,27 +78,16 @@ void PrintSummaryLocked() {
                 static_cast<unsigned long long>(bound),
                 static_cast<unsigned long long>(seen),
                 seen != 0 ? 100.0 * double(bound) / double(seen) : 0.0);
-    if (!s.reasons.empty()) {
-        std::printf("V2 compute refusals:");
-        for (const auto& [reason, count] : s.reasons) {
-            std::printf(" %s %llu;", reason.c_str(), static_cast<unsigned long long>(count));
-        }
-        std::printf("\n");
-    }
+    // Which programs the dispatches are: the hottest ones are what a correctness check can start
+    // with, and a refused program's dispatches show how much of the frame the refusal costs. Also
+    // the refusal classes, which are updated under the module cache's lock (not State's).
+    PrintProgramsLocked();
     std::fflush(stdout);
 }
 
 void PrintAtExit() {
     std::scoped_lock lock{State().mutex};
     PrintSummaryLocked();
-}
-
-void Bootstrap() {
-    if (State().registered) {
-        return;
-    }
-    State().registered = true;
-    std::atexit(PrintAtExit);
 }
 
 void NoteReasonLocked(std::string reason) {
@@ -107,6 +101,8 @@ struct ModuleEntry {
     vk::ShaderModule module;
     std::vector<ShaderV2::DescriptorBinding> descriptors;
     u64 state = 0;
+    u64 pgm = 0;        ///< the program, to sum its states in the exit summary
+    u64 dispatches = 0; ///< dispatches this entry was selected for (its state)
 };
 
 std::mutex& CacheMutex() {
@@ -116,11 +112,99 @@ std::mutex& CacheMutex() {
 
 std::unordered_map<u64, ModuleEntry>& Cache() {
     static std::unordered_map<u64, ModuleEntry> cache;
+    // The exit summary reads the cache and its lock: register it after both are constructed, so
+    // it runs before their destructors. Registered here rather than at the first refusal, which
+    // happens before the cache exists (an earlier handler would run after the destruction).
+    static const bool summary = [] {
+        std::atexit(PrintAtExit);
+        return true;
+    }();
+    (void)summary;
     return cache;
+}
+
+void PrintProgramsLocked() {
+    std::map<u64, u64> bound_by_program;
+    std::map<std::string, u64> refused_dispatches;
+    std::map<std::string, u64> refused_programs;
+    std::map<std::pair<u64, std::string>, u64> refused_by_program;
+    {
+        std::scoped_lock cache_lock{CacheMutex()};
+        refused_programs = State().reasons; // its writers hold this lock, not State's
+        for (const auto& [key, entry] : Cache()) {
+            if (entry.dispatches == 0) {
+                continue;
+            }
+            if (entry.ok) {
+                bound_by_program[entry.pgm] += entry.dispatches;
+            } else {
+                refused_dispatches[entry.reason] += entry.dispatches;
+                refused_by_program[{entry.pgm, entry.reason}] += entry.dispatches;
+            }
+        }
+    }
+    if (!refused_programs.empty()) {
+        std::printf("V2 compute refusals:");
+        for (const auto& [reason, count] : refused_programs) {
+            std::printf(" %s %llu;", reason.c_str(), static_cast<unsigned long long>(count));
+        }
+        std::printf("\n");
+    }
+    if (!refused_dispatches.empty()) {
+        std::printf("V2 compute refusals (dispatches):");
+        for (const auto& [reason, count] : refused_dispatches) {
+            std::printf(" %s %llu;", reason.c_str(), static_cast<unsigned long long>(count));
+        }
+        std::printf("\n");
+    }
+    if (!bound_by_program.empty()) {
+        std::vector<std::pair<u64, u64>> top{bound_by_program.begin(), bound_by_program.end()};
+        std::ranges::sort(top, std::greater{}, &std::pair<u64, u64>::second);
+        std::printf("V2 compute top programs:");
+        for (size_t i = 0; i < std::min<size_t>(8, top.size()); ++i) {
+            std::printf(" %016llx %llu;", static_cast<unsigned long long>(top[i].first),
+                        static_cast<unsigned long long>(top[i].second));
+        }
+        std::printf("\n");
+    }
+    if (!refused_by_program.empty()) {
+        // Which program carries each refusal class: the count above says how many dispatches
+        // stay on the old path, this line says what to translate or bind next.
+        std::vector<std::pair<std::pair<u64, std::string>, u64>> top{refused_by_program.begin(),
+                                                                     refused_by_program.end()};
+        std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::printf("V2 compute top refused programs:");
+        for (size_t i = 0; i < std::min<size_t>(8, top.size()); ++i) {
+            std::printf(" %016llx %s %llu;",
+                        static_cast<unsigned long long>(top[i].first.first),
+                        top[i].first.second.c_str(),
+                        static_cast<unsigned long long>(top[i].second));
+        }
+        std::printf("\n");
+    }
 }
 
 u32 FlatIndex(const GcnV2::Plan::DwordSource& source) {
     return source.root + source.offset / 4;
+}
+
+/// Where one Plan descriptor's dwords come from, as the v2 binder reads them: flat user-data
+/// indices, immediate bits, or a guest table pointer plus byte offset.
+void SetDescriptorSources(const GcnV2::Plan::Resource& resource,
+                          ShaderV2::DescriptorBinding& descriptor) {
+    for (u32 i = 0; i < resource.dwords && i < 8; ++i) {
+        const auto& source = resource.sources[i];
+        if (source.table) {
+            descriptor.source[i] = source.root;
+            descriptor.table_offset[i] = source.offset;
+            descriptor.table_mask |= u8(1u << i);
+        } else if (source.kind == GcnV2::Plan::RefKind::UserData) {
+            descriptor.source[i] = FlatIndex(source);
+        } else {
+            descriptor.source[i] = ShaderV2::DescriptorBinding::FlatNone;
+            descriptor.immediate[i] = u32(source.value);
+        }
+    }
 }
 
 /// A program with a V# the old path reaches through the layer page table: the module binds a
@@ -133,8 +217,10 @@ bool PagedBuffer(const Shader::Info& info) {
         if (buffer.IsSpecial()) {
             continue; // GDS/LDS/flatbuf: bound by the binder itself, never paged
         }
-        if (Shader::IsPagedBuffer(true, buffer.GetSharp(info), buffer.is_formatted,
-                                  info.pgm_hash)) {
+        // The binder below classifies the sharp with formatted=false; the module cannot read a
+        // page table either way, so the gate must agree with it (a formatted crossing V# would
+        // otherwise pass when BB_PAGED_FORMATTED=0 and be signed as a zero dword).
+        if (Shader::IsPagedBuffer(true, buffer.GetSharp(info), false, info.pgm_hash)) {
             return true;
         }
     }
@@ -164,6 +250,23 @@ std::optional<u64> FormatSalt(const Shader::Info& info) {
                                      (u64(u32(format.swizzle.array[1])) << 32) |
                                      (u64(u32(format.swizzle.array[2])) << 40) |
                                      (u64(u32(format.swizzle.array[3])) << 48));
+    }
+    return salt;
+}
+
+/// The guest T# formats of the images this dispatch writes. The v2 storage image is declared
+/// format-less (one module serves every compatible format), but its sampled type is F32: a
+/// module built while the T# was float must not serve a later dispatch whose T# is integer, so
+/// the module cache key carries the written images' formats (the old path's ImageType does).
+u64 ImageFormatSalt(const Shader::Info& info) {
+    u64 salt = 0;
+    for (const auto& image : info.images) {
+        if (!image.is_written) {
+            continue;
+        }
+        const Gcn::Image sharp = image.GetSharp(info);
+        salt = HashCombine(salt, u64(u32(sharp.GetDataFmt())) |
+                                     (u64(u32(sharp.GetNumberFmt())) << 8));
     }
     return salt;
 }
@@ -203,11 +306,32 @@ bool FetchBufferFormat(const Shader::Info& info, const GcnV2::Plan::Resource& re
 /// The descriptor dwords of a resource come from the stage's flattened user data or from
 /// immediates, never from a table or a runtime value: those stay on the old path.
 bool BindableSources(const GcnV2::Plan::Resource& resource, u32 count, std::string& reason) {
+    u32 table_root = ~0u;
     for (u32 i = 0; i < count; ++i) {
         const auto& source = resource.sources[i];
-        if (source.table) {
-            reason = "plan_table";
+        if (source.modified != 0) {
+            // A rewritten descriptor dword has no binder rule; a table word would also have to
+            // be rewritten in the snapshot.
+            reason = "plan_modified";
             return false;
+        }
+        if (source.table) {
+            // A V#/T#/S# in a guest constant table: the binder reads the words through the
+            // user-data pointer (V2BindTables::Resolve), as the old SRT walker read them. The
+            // pointer itself must be a user-data SGPR pair: an immediate table address has no
+            // guest range the binder can follow. Resolve reads every table word of the
+            // descriptor through one pointer, so a descriptor assembled from two tables is not
+            // bindable.
+            if (source.kind != GcnV2::Plan::RefKind::UserData) {
+                reason = "plan_table";
+                return false;
+            }
+            if (table_root != ~0u && table_root != source.root) {
+                reason = "plan_table";
+                return false;
+            }
+            table_root = source.root;
+            continue;
         }
         if (source.kind == GcnV2::Plan::RefKind::Dynamic) {
             reason = "plan_dynamic";
@@ -216,10 +340,6 @@ bool BindableSources(const GcnV2::Plan::Resource& resource, u32 count, std::stri
         if (source.kind != GcnV2::Plan::RefKind::UserData &&
             source.kind != GcnV2::Plan::RefKind::Immediate) {
             reason = "plan_ref";
-            return false;
-        }
-        if (source.modified != 0) {
-            reason = "plan_modified";
             return false;
         }
     }
@@ -278,10 +398,13 @@ bool BindableComputePlan(const GcnV2::Plan::Plan& plan, const GcnV2::Spirv::Comp
             if (!BindableSources(resource, 8, reason)) {
                 return false;
             }
-            if ((resource.usage & (GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic |
-                                   GcnV2::Plan::UsageLoad)) != 0) {
-                // Storage images are declared with a fixed RGBA32F view and a written image
-                // needs the old path's format-correct view; not this slice.
+            // A store-only image is a format-less storage image and the binder binds the guest
+            // T# view (CheckStorageImageFormats below refuses an integer-format one). Atomics
+            // need a module format, and an image load still goes through the sampled binder with
+            // a float type: both keep the old path.
+            if ((resource.usage & (GcnV2::Plan::UsageAtomic | GcnV2::Plan::UsageLoad)) != 0 ||
+                ((resource.usage & GcnV2::Plan::UsageStore) != 0 &&
+                 (resource.usage & (GcnV2::Plan::UsageSample | GcnV2::Plan::UsageGather)) != 0)) {
                 reason = "plan_storage_image";
                 return false;
             }
@@ -340,12 +463,19 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
             break;
         case Kind::Buffer:
             descriptor.kind = ShaderV2::DescriptorKind::StorageBuffer;
+            // The module adds PushData::buf_offsets[slot] (spirv_memory.cpp NodeBufferOffset);
+            // compute is never the vertex stage, so its index is the plan slot.
+            descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(false, resource.slot);
             break;
         case Kind::Gds:
             descriptor.kind = ShaderV2::DescriptorKind::GdsBuffer;
             break;
         case Kind::Image:
-            descriptor.kind = ShaderV2::DescriptorKind::SampledImage;
+            // A store-only image (the gate refuses the other classes) is a format-less storage
+            // image; the binder binds the guest T# view, whose format then decides the texels.
+            descriptor.kind = (resource.usage & GcnV2::Plan::UsageStore) != 0
+                                  ? ShaderV2::DescriptorKind::StorageImage
+                                  : ShaderV2::DescriptorKind::SampledImage;
             break;
         case Kind::Sampler:
             descriptor.kind = ShaderV2::DescriptorKind::Sampler;
@@ -355,24 +485,64 @@ std::vector<ShaderV2::DescriptorBinding> BuildDescriptors(const GcnV2::Plan::Pla
         }
         if (resource.kind == Kind::Buffer || resource.kind == Kind::Image ||
             resource.kind == Kind::Sampler) {
-            for (u32 i = 0; i < resource.dwords && i < 8; ++i) {
-                const auto& source = resource.sources[i];
-                if (source.kind == GcnV2::Plan::RefKind::UserData) {
-                    descriptor.source[i] = FlatIndex(source);
-                } else {
-                    descriptor.source[i] = ShaderV2::DescriptorBinding::FlatNone;
-                    descriptor.immediate[i] = u32(source.value);
-                }
-            }
+            SetDescriptorSources(resource, descriptor);
         }
         out.push_back(descriptor);
     }
     return out;
 }
 
+/// Where one Plan descriptor's dwords come from, as BuildDescriptors writes them: flat
+/// user-data indices, immediate bits, or a guest table pointer plus byte offset.
+ShaderV2::DescriptorBinding SourceBinding(const GcnV2::Plan::Resource& resource) {
+    ShaderV2::DescriptorBinding binding{};
+    binding.dwords = u8(resource.dwords);
+    SetDescriptorSources(resource, binding);
+    return binding;
+}
+
+/// The storage images the compute gate now accepts are declared format-less, but with the F32
+/// sampled type: an integer guest T# would be written through the wrong type. The gate reads the
+/// same T# words the binder will, so a per-dispatch format mismatch is refused, not corrupted.
+bool CheckStorageImageFormats(const Shader::Info& info, const GcnV2::Plan::Plan& plan,
+                              bool write_without_format, std::string& reason) {
+    using Kind = GcnV2::Plan::ResourceKind;
+    const auto user_data = info.FlatUserData();
+    for (const auto& resource : plan.resources) {
+        if (resource.kind != Kind::Image ||
+            (resource.usage & GcnV2::Plan::UsageStore) == 0) {
+            continue;
+        }
+        if (!write_without_format) {
+            // The module declares the image format-less; without the device feature the module
+            // or the pipeline would be invalid.
+            reason = "plan_storage_image";
+            return false;
+        }
+        std::array<u32, 8> dwords{};
+        if (!V2BindTables::Resolve(SourceBinding(resource), user_data, dwords)) {
+            reason = "plan_storage_image";
+            return false;
+        }
+        Gcn::Image sharp{};
+        std::memcpy(&sharp, dwords.data(), sizeof(sharp));
+        if (sharp.GetDataFmt() == Gcn::DataFormat::FormatInvalid ||
+            Gcn::IsBlockCoded(sharp.GetDataFmt())) {
+            reason = "plan_storage_image_fmt";
+            return false;
+        }
+        if (Gcn::IsInteger(sharp.GetNumberFmt())) {
+            reason = "plan_storage_image_int";
+            return false;
+        }
+    }
+    reason.clear();
+    return true;
+}
+
 /// A refusal is counted once per (program, compute state), not once per dispatch.
-void Attach(PipelineSelection& selection, ModuleEntry& entry, u64& compute_key) {
-    constexpr u32 stage = u32(Shader::SwStage::Compute);
+void Attach(PipelineSelection& selection, ModuleEntry& entry, u64& compute_key) {    constexpr u32 stage = u32(Shader::SwStage::Compute);
+    ++entry.dispatches;
     if (!entry.ok) {
         return;
     }
@@ -404,14 +574,14 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
               std::span<const u32> code, const Instance& instance, u64& compute_key) {
     constexpr u32 stage = u32(Shader::SwStage::Compute);
     selection.v2_descriptors[stage] = nullptr;
-    if (!ShaderV2::Enabled() || ShaderV2::OldSelectionForced() || code.empty()) {
+    if (!ShaderV2::Enabled() || !ShaderV2::ComputeEnabled() || ShaderV2::OldSelectionForced() ||
+        (!bb_env_on("BB_SHADER_V2_COMPUTE") && !Game::ShaderV2Compute()) || code.empty()) {
         return;
     }
     const Shader::Info* info = selection.infos[0];
     if (info == nullptr) {
         return;
     }
-    Bootstrap();
     State().seen.fetch_add(1, std::memory_order_relaxed);
     if (!ShaderV2::Allowed(info->pgm_hash)) {
         return;
@@ -433,31 +603,61 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (formats) {
         state = HashCombine(state, *formats);
     }
+    // The storage-image module is format-less but has the F32 sampled type; a dispatch whose
+    // written T# is integer must not reuse a module built from a float one, and the cache hit
+    // path never reaches CheckStorageImageFormats.
+    state = HashCombine(state, ImageFormatSalt(*info));
+    // Paging is per dispatch: the same program and formats can be dispatched once with a small
+    // buffer and then with a buffer that only the page table reaches. The module cache key must
+    // tell those apart, or the paged dispatch reuses the direct-binding module and its binder
+    // below cannot bind the sharp (a zero dword until now).
+    const bool paged = PagedBuffer(*info);
+    if (paged) {
+        static constexpr u64 kPagedSalt = 0x9e3779b97f4a7c15ull;
+        state = HashCombine(state, kPagedSalt);
+    }
     const u64 key = HashCombine(info->pgm_hash, state);
+    bool cached = false;
     {
         std::scoped_lock lock{CacheMutex()};
         const auto found = Cache().find(key);
         if (found != Cache().end()) {
             Attach(selection, found->second, compute_key);
-            MaybePrintRates();
-            return;
+            cached = true;
         }
+    }
+    if (cached) {
+        // Outside the module cache: the rate summary takes State's lock and then reads the cache
+        // under CacheMutex (the PrintProgramsLocked order), and that must not be entered twice.
+        MaybePrintRates();
+        return;
     }
 
     ModuleEntry entry;
     entry.state = state;
+    entry.pgm = info->pgm_hash;
     std::string reason;
-    if (!formats) {
+    // BB_SHADER_V2=verify on inFAMOUS (2026-11-04): the v2 module of this program writes zeroes
+    // where the old path writes the converted values (1x1x1 groups, 1 written buffer of 56 bytes,
+    // 24 bytes differ, max float 1; the read V# of both binders resolved to the same storage).
+    // Keep it on the old path until the translation is fixed.
+    static constexpr u64 kVerifiedMismatch[] = {0xcfe61c5cull};
+    const bool verified_mismatch = std::ranges::any_of(
+        kVerifiedMismatch, [&](u64 hash) { return hash == info->pgm_hash; });
+    if (verified_mismatch && !ShaderV2::Verify()) {
+        reason = "verified_mismatch"; // verify mode still studies the program
+    } else if (!formats) {
         // A formatted V# the old frontend cannot read cannot be part of the module key.
         reason = "format_unknown";
     } else if (instance.SubgroupSize() != 64) {
         // The module's lane masks, MBCNT and LDS layout assume GCN's 64-lane wave; the old
         // pipeline asks the driver for it explicitly (pipeline.cpp Wave64).
         reason = "wave_size";
-    } else if (PagedBuffer(*info)) {
+    } else if (paged) {
         // A V# this big (or crossing imports) goes through the page table in the old path: the
-        // module would have to read that record, which the v2 ABI does not model. Per program,
-        // not wholesale: most compute work buffers are small and bind directly.
+        // module would have to read that record, which the v2 ABI does not model. Per dispatch,
+        // not per program: most compute work buffers are small and bind directly, and the same
+        // program is dispatched with both.
         reason = "paged_buffer";
     } else if (compute.lds_size >
                instance.GetPhysicalDevice().getProperties().limits.maxComputeSharedMemorySize) {
@@ -481,6 +681,10 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         // reason set
     }
     if (reason.empty()) {
+        CheckStorageImageFormats(*info, translation.plan,
+                                 instance.IsStorageImageWriteWithoutFormatEnabled(), reason);
+    }
+    if (reason.empty()) {
         std::string validation;
         if (!GcnV2::ValidateModule(translation.spirv, validation)) {
             std::printf("V2 compute: program %016llx: invalid module: %s\n",
@@ -489,6 +693,18 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         }
     }
     const vk::Device device = instance.GetDevice();
+    // BB_SHADER_V2_SPIRV_DUMP=<dir>: the compute binder makes its module itself, so the draw
+    // path's dump in pipeline_compile.cpp does not see it; write the same name here.
+    static const char* spirv_dump_dir = bb_env("BB_SHADER_V2_SPIRV_DUMP");
+    if (reason.empty() && spirv_dump_dir != nullptr && !translation.spirv.empty()) {
+        const std::string path =
+            fmt::format("{}/v2_{:016x}_{}.spv", spirv_dump_dir,
+                        u64(info->pgm_hash), u32(Shader::SwStage::Compute));
+        if (FILE* file = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(translation.spirv.data(), sizeof(u32), translation.spirv.size(), file);
+            std::fclose(file);
+        }
+    }
     if (reason.empty()) {
         entry.module = CompileSPV(translation.spirv, device);
         entry.descriptors = BuildDescriptors(translation.plan);
@@ -529,13 +745,15 @@ void PrintSummary() {
 } // namespace ShaderV2Compute
 
 void Rasterizer::BindV2GdsBuffer(const ShaderV2::DescriptorBinding& resource,
-                                 u32& set_write_index) {
+                                 u32& set_write_index, DrawBindingContext& ctx) {
+    auto& set_writes = ctx.set_writes;
+    auto& buffer_infos = ctx.buffer_infos;
     // The whole 64 KiB window at byte offset 0: append/consume index it
     // from M0 without a V# base.
     const auto* gds = buffer_cache.GetGdsBuffer();
     buffer_infos.emplace_back(gds->Handle(), 0, gds->SizeBytes());
-    needs_barrier |= runtime.IsBufferAccessed(gds, 0, gds->SizeBytes());
-    bound_buffers.emplace_back(gds, 0, gds->SizeBytes(), true, 0);
+    ctx.needs_barrier |= runtime.IsBufferAccessed(gds, 0, gds->SizeBytes());
+    ctx.bound_buffers.emplace_back(gds, 0, gds->SizeBytes(), true, 0);
     set_writes[set_write_index++] = vk::WriteDescriptorSet{
         .dstBinding = resource.binding,
         .dstArrayElement = 0,
@@ -547,19 +765,29 @@ void Rasterizer::BindV2GdsBuffer(const ShaderV2::DescriptorBinding& resource,
 
 void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const u32> flat,
                                      const ShaderV2::DescriptorBinding& resource,
-                                     u32& set_write_index) {
-    // GCN in-buffer offsets from the sharp's base, so the descriptor has to
-    // start at that base: the old path's push-data offset has no
-    // counterpart in the v2 ABI (an unaligned offset is refused).
+                                     u32& set_write_index, DrawBindingContext& ctx) {
+    auto& set_writes = ctx.set_writes;
+    auto& buffer_infos = ctx.buffer_infos;
+    // GCN in-buffer offsets are relative to the sharp's base. A Vulkan descriptor must start at
+    // StorageMinAlignment, so an unaligned cache offset is bound aligned down and the remainder
+    // goes through PushData::buf_offsets, exactly as the old BindGuestBuffer and the v2 draw
+    // binder (v2_bind_buffer.cpp) do; the module adds it back (spirv_memory.cpp
+    // NodeBufferOffset).
     std::array<u32, 8> sharp_dwords{};
     bool readable = true;
-    for (u32 i = 0; i < resource.dwords; ++i) {
-        if (resource.source[i] == ShaderV2::DescriptorBinding::FlatNone) {
-            sharp_dwords[i] = resource.immediate[i];
-        } else if (resource.source[i] < flat.size()) {
-            sharp_dwords[i] = flat[resource.source[i]];
-        } else {
-            readable = false;
+    if (resource.table_mask != 0) {
+        // A V# in a guest constant table: read the dwords through the user-data pointer, the
+        // way the old path's SRT walker read them (the draw binder resolves the same words).
+        readable = V2BindTables::Resolve(resource, flat, sharp_dwords);
+    } else {
+        for (u32 i = 0; i < resource.dwords; ++i) {
+            if (resource.source[i] == ShaderV2::DescriptorBinding::FlatNone) {
+                sharp_dwords[i] = resource.immediate[i];
+            } else if (resource.source[i] < flat.size()) {
+                sharp_dwords[i] = flat[resource.source[i]];
+            } else {
+                readable = false;
+            }
         }
     }
     Gcn::Buffer sharp{};
@@ -567,6 +795,29 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
     const bool written =
         (resource.usage &
          u32(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageAtomic)) != 0;
+    // BB_COPY_SKIP_SAME: the old BindBuffers binds the filtered control list in place of the
+    // game's buffer 0. The module addresses entries from the descriptor's base, so the same
+    // override keeps the two passes on the same list (the V# words it reads for the stride and
+    // the record count still describe the same 12-byte entries). Compare the sharp, not the
+    // slot: only that buffer is the control list.
+    const Gcn::Buffer control_sharp =
+        !stage.buffers.empty() && !stage.buffers[0].IsSpecial()
+            ? stage.buffers[0].GetSharp(stage)
+            : Gcn::Buffer::Null();
+    if (copy_control.buffer != nullptr &&
+        std::memcmp(&sharp, &control_sharp, sizeof(sharp)) == 0) {
+        ctx.push_data.AddOffset(resource.offset_index, 0);
+        buffer_infos.emplace_back(copy_control.buffer->Handle(), copy_control.offset,
+                                  copy_control.size);
+        set_writes[set_write_index++] = vk::WriteDescriptorSet{
+            .dstBinding = resource.binding,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .pBufferInfo = &buffer_infos.back(),
+        };
+        return;
+    }
     const VideoCore::Buffer* bound = nullptr;
     u64 bound_offset = 0;
     u64 bound_size = 0;
@@ -585,22 +836,38 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
                         u32(sharp.GetSize()));
         }
     }
+    u64 bound_adjust = 0;
+    u64 guest_offset = 0;
+    u64 guest_size = 0;
     if (readable && !paged && base != 0 && sharp.GetSize() != 0) {
-        const u64 size = memory->ClampRangeSize(base, sharp.GetSize());
+        guest_size = memory->ClampRangeSize(base, sharp.GetSize());
         std::tie(bound, bound_offset) =
-            buffer_cache.ObtainBuffer(base, size, written, false);
-        if (bound_offset % instance.StorageMinAlignment() == 0) {
-            bound_size =
-                std::min<u64>(size, bound->SizeBytes() - bound_offset);
-        } else {
-            static std::atomic<u32> told{0};
-            if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
-                std::printf("V2 buffer: %#llx+%llu unaligned (%llu)\n",
-                            (unsigned long long)base,
-                            (unsigned long long)size,
-                            (unsigned long long)bound_offset);
-            }
+            buffer_cache.ObtainBuffer(base, guest_size, written, false);
+        guest_offset = bound_offset;
+        const u64 alignment = instance.StorageMinAlignment();
+        const u64 offset_aligned = Common::AlignDown(bound_offset, alignment);
+        bound_adjust = bound_offset - offset_aligned;
+        if (bound == nullptr || bound_adjust >= 256) {
+            // PushData::buf_offsets holds one byte per slot; a descriptor further below its
+            // range cannot be expressed.
             bound = nullptr;
+        } else {
+            // The module reads this slot's byte from the same stage split index the draw binder
+            // uses (Shader::AbiV2::BufferOffsetIndex; compute counts from 0 like the PS).
+            if (bound_adjust != 0) {
+                static std::atomic<u32> told{0};
+                if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    std::printf("V2 buffer: %#llx+%llu bound %llu below (adjust %llu)\n",
+                                (unsigned long long)base,
+                                (unsigned long long)guest_size,
+                                (unsigned long long)offset_aligned,
+                                (unsigned long long)bound_adjust);
+                }
+            }
+            ctx.push_data.AddOffset(resource.offset_index, u32(bound_adjust));
+            bound_offset = offset_aligned;
+            bound_size =
+                std::min<u64>(guest_size + bound_adjust, bound->SizeBytes() - bound_offset);
         }
     }
     if (bound == nullptr) {
@@ -613,11 +880,13 @@ void Rasterizer::BindV2ComputeBuffer(const Shader::Info& stage, std::span<const 
         buffer_infos.emplace_back(stream.Handle(), zero_offset, sizeof(zero));
     } else {
         buffer_infos.emplace_back(bound->Handle(), bound_offset, bound_size);
-        bound_buffers.emplace_back(bound, bound_offset, u32(bound_size),
-                                       written, base);
+        // The guest range, not the aligned descriptor: the old BindGuestBuffer records the same
+        // pair, and the access trace is what orders the previous GPU writes before this
+        // dispatch (the v2 draw binder does this too).
+        ctx.bound_buffers.emplace_back(bound, guest_offset, u32(guest_size), written, base);
+        ctx.needs_barrier |= runtime.IsBufferAccessed(bound, guest_offset, guest_size, written);
         if (written) {
-            texture_cache.InvalidateMemoryFromGPU(base,
-                                                  bound_size);
+            texture_cache.InvalidateMemoryFromGPU(base, guest_size);
         }
     }
     set_writes[set_write_index++] = vk::WriteDescriptorSet{

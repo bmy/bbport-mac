@@ -174,26 +174,24 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     used_prepared = nullptr;
     NoteDrawTarget(liverpool->regs);
     if (prepared) {
-        // BB_SHADER_V2=on: the workers select the old modules; their prepared pipeline would
-        // never be the v2 one. (The v2 experiment pays a full re-selection per draw.)
-        if (!ShaderV2::Enabled()) {
-            if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
-                used_prepared = prepared;
-                return pipeline;
-            }
+        // The workers apply the same v2 pair gate to the modules they can see, so their key
+        // carries v2_stages when the pipeline it names was built that way.
+        if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
+            used_prepared = prepared;
+            return pipeline;
         }
     }
     // The previous draw's selection while it holds (pipeline_select_fast.cpp); BB_PIPELINE_MEMO=2
-    // makes the full one too and compares. Without dynamic vertex input the key is specialized on
-    // the vertex attributes' formats read through user data (the specialization check does not
-    // compare them), so there the full selection is used.
-    const bool remember = select_regs && !indirect && instance.IsVertexInputDynamicState() &&
-                          !ShaderV2::Enabled();
+    // makes the full one too and compares. The verify path's forced old selection must not take
+    // a remembered v2 pipeline.
+    const bool remember =
+        select_regs && !indirect && !ShaderV2::OldSelectionForced();
     sel.draw_indirect_params = params;
     const GraphicsPipeline* fast = remember ? TryRememberedSelection() : nullptr;
     if (fast && RegsState::Mode() != 2) {
         return fast;
     }
+    sel.draw_indirect_params = params;
     if (!RefreshGraphicsKey(sel)) {
         if (fast) {
             ++remembered_mismatches;
@@ -263,6 +261,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (CompileTrace()) std::printf("Compile: graphics pipeline %#llx\n", (unsigned long long)pipeline_hash);
     CompileTimer timer{BbCompileLog::Kind::Graphics, pipeline_hash};
     GraphicsPipeline::SerializationSupport sdata{};
+    // The old permutations behind the v2 stages: the preload restores their Program::info.
+    sdata.v2_backing = sel.v2_backing;
     auto& slot = graphics_pipelines[sel.graphics_key];
     slot = std::make_unique<GraphicsPipeline>(instance, scheduler, desc_heap, profile,
                                               sel.graphics_key, *pipeline_cache, sel.infos,
@@ -333,9 +333,11 @@ const GraphicsPipeline* PipelineCache::CompileInBackground(const PipelineSelecti
     Compiler().Submit([this, job, key = selection.graphics_key, infos = selection.infos,
                       runtime_infos = selection.runtime_infos, fetch = selection.fetch_shader,
                       modules = selection.modules,
-                      v2_descriptors = selection.v2_descriptors]() mutable {
+                      v2_descriptors = selection.v2_descriptors,
+                      v2_backing = selection.v2_backing]() mutable {
         const auto start = std::chrono::steady_clock::now();
         GraphicsPipeline::SerializationSupport sdata{};
+        sdata.v2_backing = v2_backing;
         auto pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos, runtime_infos,
             fetch, modules, sdata, false, v2_descriptors);
@@ -444,7 +446,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
 
 void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u32> code,
                                     u64 stage_state,
-                                    const GcnV2::Spirv::VertexStageInfo* vertex) {
+                                    const GcnV2::Spirv::VertexStageInfo* vertex,
+                                    const GcnV2::Spirv::FragmentStageInfo* fragment) {
     if (!ShaderV2::Enabled() || code.empty()) {
         return;
     }
@@ -457,12 +460,18 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     if (info.sw_stage == Shader::SwStage::Vertex && vertex == nullptr) {
         return; // no draw state: a vertex module without the fetch/prologue would not be one
     }
-    const u64 key = ShaderV2::StageHash(info.pgm_hash, u32(info.sw_stage), stage_state);
+    if (info.sw_stage == Shader::SwStage::Fragment && fragment == nullptr) {
+        return; // no SPI state: the entry VGPRs and VINTRP locations would be guesses
+    }
+    // The key names the module on disk too: the stage hash (program, stage, draw state) plus
+    // the v2 module version (PipelineStore::ShaderV2ModuleKey).
+    const u64 key = PipelineStore::ShaderV2ModuleKey(
+        ShaderV2::StageHash(info.pgm_hash, u32(info.sw_stage), stage_state));
     if (!v2_checked.insert(key).second) {
         return;
     }
-    auto generated =
-        ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)), vertex);
+    auto generated = ShaderV2::Generate(info, code, ShaderV2::UserDataBinding(u32(info.sw_stage)),
+                                        vertex, fragment, profile.needs_buffer_offsets);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
         ShaderV2::NoteModuleRefusal(key, generated.reason);
@@ -492,41 +501,60 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     const vk::ShaderModule module = CompileSPV(generated.spirv, device);
     SetObjectName(device, module,
                   fmt::format("{}_v2", GetShaderName(info.hw_stage, info.pgm_hash)));
+    // Kept for the next start; a write failure leaves the translator to run again, not the game.
+    PipelineStore::SaveShaderV2Module(info, u32(info.sw_stage), stage_state,
+                                      std::move(generated.spirv), generated.descriptors,
+                                      generated.interp);
+    std::unique_lock lk{v2_mutex};
     v2_modules.emplace(key, V2ProgramModule{module, std::move(generated.descriptors),
-                                            generated.interp_inputs});
+                                            generated.interp});
 }
 
-const V2ProgramModule* PipelineCache::FindV2Module(u64 pgm_hash, u32 sw_stage,
-                                                   u64 stage_state) const {
-    const auto it = v2_modules.find(ShaderV2::StageHash(pgm_hash, sw_stage, stage_state));
+const V2ProgramModule* PipelineCache::FindV2ModuleByKey(u64 key) const {
+    std::shared_lock lk{v2_mutex};
+    const auto it = v2_modules.find(key);
     return it != v2_modules.end() ? &it->second : nullptr;
 }
 
 void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     auto& key = selection.graphics_key;
     key.v2_stages = 0;
+    selection.v2_descriptors.fill(nullptr);
+    selection.v2_backing = {};
     if (!ShaderV2::Enabled() || ShaderV2::OldSelectionForced() || !selection.regs) {
         return;
     }
+    // Draw-preparation workers run the same gate so a prepared pipeline key names the v2
+    // stages; they never translate a module (the GPU thread owns v2_modules' inserts and the
+    // statistics), so they only see the modules already in the cache.
+    const bool worker = selection.worker != nullptr;
+    // What the stage's selection hash was before the v2 modules replaced it: the preload needs
+    // the old Program::info behind each v2 stage.
+    const auto old_hashes = key.stage_hashes;
     const auto& regs = *selection.regs;
-    if (regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs) {
-        return; // only a plain VS+PS draw; the other stages stay on the old path
-    }
     const auto* vs = selection.infos[u32(Shader::SwStage::Vertex)];
     const auto* fs = selection.infos[u32(Shader::SwStage::Fragment)];
-    if (vs == nullptr || fs == nullptr) {
-        ShaderV2::NotePair(false, "missing_stage");
-        ShaderV2::NotePairDraw(vs != nullptr ? vs->pgm_hash : 0,
-                               fs != nullptr ? fs->pgm_hash : 0, "missing_stage");
+    if (regs.stage_enable.raw != Gcn::ShaderStageEnable::VgtStages::Vs) {
+        // The v2 modules implement the plain vertex and fragment stages only: in the other
+        // configurations the vertex program runs as an export/local shader next to its geometry,
+        // hull or tessellation stages. Counted per pair and mode so the class is not silently
+        // left out of the deny reasons.
+        if (!worker) {
+            const std::string reason =
+                fmt::format("stage_mode_{:02x}", u32(regs.stage_enable.raw));
+            ShaderV2::NotePairDraw(vs != nullptr ? vs->pgm_hash : 0,
+                                   fs != nullptr ? fs->pgm_hash : 0, reason);
+        }
         return;
     }
-    // The refused draw is counted per program pair, and the pair summary names the module
-    // refusal behind a missing module: which pair carries plan_buffer/plan_table is the unit
-    // the next slice is chosen from.
-    const auto refuse = [&](std::string reason) {
-        ShaderV2::NotePair(false, reason);
-        ShaderV2::NotePairDraw(vs->pgm_hash, fs->pgm_hash, std::move(reason));
-    };
+    if (vs == nullptr) {
+        const std::string reason = fs == nullptr ? "missing_stage_both" : "missing_stage_vs";
+        if (!worker) {
+            ShaderV2::NotePair(false, reason);
+            ShaderV2::NotePairDraw(0, fs != nullptr ? fs->pgm_hash : 0, reason);
+        }
+        return;
+    }
     // The vertex module depends on the fetch shader and the old prologue/epilogue registers:
     // build that state first. Without it there is no equivalent module, so the VS stays old and
     // the refusal is counted (the fragment stage can still go through v2 alone).
@@ -538,20 +566,138 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
         regs.vs_output_control, vs_state, vs_reason);
     if (!vs_state_ok) {
         // A copy: the pair detail below names the reason for a not_generated draw.
-        ShaderV2::NoteRefusal(vs_reason);
+        if (!worker) {
+            ShaderV2::NoteRefusal(vs_reason);
+        }
     } else {
-        vs_state_hash = ShaderV2::VertexStageHash(vs_state);
+        // The v2 module adds PushData::buf_offsets only when the device needs them; the key
+        // must not hand a module built without them to a device that does.
+        vs_state_hash = ShaderV2::VertexStageHash(vs_state) ^
+                        (profile.needs_buffer_offsets ? (1ull << 63) : 0);
     }
-    CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code, vs_state_hash,
-                    vs_state_ok ? &vs_state : nullptr);
-    CompileV2Module(*fs, Gcn::GetParams(regs.ps_program).code, 0, nullptr);
-    const u64 vs_key = ShaderV2::StageHash(vs->pgm_hash, u32(vs->sw_stage), vs_state_hash);
-    const u64 fs_key = ShaderV2::StageHash(fs->pgm_hash, u32(fs->sw_stage), 0);
-    const auto* vs_module = vs_state_ok ? FindV2Module(vs->pgm_hash, u32(vs->sw_stage),
-                                                       vs_state_hash)
-                                        : nullptr;
-    const auto* fs_module = FindV2Module(fs->pgm_hash, u32(fs->sw_stage), 0);
+    if (fs == nullptr) {
+        // A draw with no fragment program: the old pipeline has no fragment stage either, and a
+        // v2 vertex module alone can drive the same depth-only pass. The absent stage is the old
+        // one (nothing is bound), so only the vertex module's own state is paired.
+        const auto refuse_vertex = [&](std::string reason) {
+            if (worker) {
+                return;
+            }
+            ShaderV2::NotePair(false, reason);
+            ShaderV2::NotePairDraw(vs->pgm_hash, 0, std::move(reason));
+        };
+        // The draw must actually write fragment depth: `UpdateDepthStencilState` enables the
+        // write only when the depth test is on and the pass does not clear the target. A
+        // stencil-only or clearing draw would leave both verify scratch targets at the clear
+        // value, so binding the vertex module would be unproven; it stays on the old path.
+        if (key.z_format == Gcn::DepthBuffer::ZFormat::Invalid ||
+            !regs.depth_control.depth_enable || !regs.depth_control.depth_write_enable ||
+            regs.depth_render_control.depth_clear_enable) {
+            refuse_vertex("missing_ps_no_depth_write");
+            return;
+        }
+        if (!vs_state_ok) {
+            refuse_vertex("missing_ps_vs_state: " + vs_reason);
+            return;
+        }
+        if (!worker) {
+            CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code, vs_state_hash, &vs_state,
+                            nullptr);
+        }
+        const u64 vs_key = PipelineStore::ShaderV2ModuleKey(
+            ShaderV2::StageHash(vs->pgm_hash, u32(vs->sw_stage), vs_state_hash));
+        const auto* vs_module =
+            ShaderV2::Allowed(vs->pgm_hash) ? FindV2ModuleByKey(vs_key) : nullptr;
+        if (vs_module == nullptr) {
+            refuse_vertex("missing_ps_not_generated:vs " + ShaderV2::ModuleRefusal(vs_key));
+            return;
+        }
+        // A draw with no fragment program whose clip distances are emulated gets the old path's
+        // generated discard fragment shader; the v2 vertex module alone has no equivalent.
+        if (selection.runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
+            refuse_vertex("missing_ps_clip");
+            return;
+        }
+        std::string reason;
+        if (!ShaderV2::PairCompatibleVertex(
+                *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], reason)) {
+            refuse_vertex(std::move(reason));
+            return;
+        }
+        selection.modules[u32(Shader::SwStage::Vertex)] = vs_module->module;
+        key.stage_hashes[u32(Shader::SwStage::Vertex)] = vs_key;
+        selection.v2_backing[u32(Shader::SwStage::Vertex)] =
+            old_hashes[u32(Shader::SwStage::Vertex)];
+        key.v2_stages = 1u << u32(Shader::SwStage::Vertex);
+        selection.v2_descriptors[u32(Shader::SwStage::Vertex)] = &vs_module->descriptors;
+        if (worker) {
+            return;
+        }
+        ShaderV2::NotePair(true, {});
+        // One line per program: how many depth-only draws now use a v2 vertex module is the
+        // change this slice is measured by.
+        static std::mutex depth_mutex;
+        static std::unordered_set<u64> depth_logged;
+        std::scoped_lock depth_lock{depth_mutex};
+        if (depth_logged.size() < 32 && depth_logged.insert(vs->pgm_hash).second) {
+            std::printf("V2 on: depth-only pair vs %016llx (no ps) bound to the v2 vertex module "
+                        "(z %u stencil %u mrt %x samples %u depth %u write %u stencil_test %u)\n",
+                        static_cast<unsigned long long>(vs->pgm_hash), u32(key.z_format),
+                        u32(key.stencil_format), key.mrt_mask, u32(key.num_samples),
+                        u32(regs.depth_control.depth_enable),
+                        u32(regs.depth_control.depth_write_enable),
+                        u32(regs.depth_control.stencil_enable));
+        }
+        return;
+    }
+    // The refused draw is counted per program pair, and the pair summary names the module
+    // refusal behind a missing module: which pair carries plan_buffer/plan_table is the unit
+    // the next slice is chosen from.
+    const auto refuse = [&](std::string reason) {
+        if (worker) {
+            return;
+        }
+        ShaderV2::NotePair(false, reason);
+        ShaderV2::NotePairDraw(vs->pgm_hash, fs->pgm_hash, std::move(reason));
+    };
+    if (!worker) {
+        CompileV2Module(*vs, Gcn::GetParams(regs.vs_program).code, vs_state_hash,
+                        vs_state_ok ? &vs_state : nullptr, nullptr);
+    }
+    // The fragment module depends on the draw's SPI_PS_INPUT_ADDR/ENA and SPI_PS_INPUT_CNTL
+    // state: the old prologue's entry VGPRs and the inputs' locations are module content.
+    std::string fs_reason;
+    GcnV2::Spirv::FragmentStageInfo fs_state{};
+    u64 fs_state_hash = 0;
+    const bool fs_state_ok = ShaderV2::BuildFragmentStageInfo(
+        *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile, fs_state,
+        fs_reason);
+    if (!fs_state_ok) {
+        if (!worker) {
+            ShaderV2::NoteRefusal(fs_reason);
+        }
+    } else {
+        fs_state_hash = ShaderV2::FragmentStageHash(fs_state) ^
+                        (profile.needs_buffer_offsets ? (1ull << 63) : 0);
+    }
+    if (!worker) {
+        CompileV2Module(*fs, Gcn::GetParams(regs.ps_program).code, fs_state_hash, nullptr,
+                        fs_state_ok ? &fs_state : nullptr);
+    }
+    const u64 vs_key = PipelineStore::ShaderV2ModuleKey(
+        ShaderV2::StageHash(vs->pgm_hash, u32(vs->sw_stage), vs_state_hash));
+    const u64 fs_key = PipelineStore::ShaderV2ModuleKey(
+        ShaderV2::StageHash(fs->pgm_hash, u32(fs->sw_stage), fs_state_hash));
+    // A cached module does not override the allowlist: a run with a limited list must not bind
+    // what an earlier ALLOW=all run left on disk.
+    const auto* vs_module = vs_state_ok && ShaderV2::Allowed(vs->pgm_hash)
+                                ? FindV2ModuleByKey(vs_key)
+                                : nullptr;
+    const auto* fs_module = ShaderV2::Allowed(fs->pgm_hash) ? FindV2ModuleByKey(fs_key) : nullptr;
     if (vs_module == nullptr && fs_module == nullptr) {
+        if (worker) {
+            return;
+        }
         ShaderV2::NotePair(false, "not_generated");
         const std::string vs_why = vs_state_ok ? ShaderV2::ModuleRefusal(vs_key) : vs_reason;
         const std::string fs_why = ShaderV2::ModuleRefusal(fs_key);
@@ -587,18 +733,24 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     if (!ShaderV2::PairCompatible(*vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], *fs,
                                   selection.runtime_infos[u32(Shader::SwStage::Fragment)],
                                   selection.graphics_key.color_buffers, profile, stages,
-                                  fs_module != nullptr ? fs_module->interp_inputs : 0, reason)) {
+                                  fs_module != nullptr ? fs_module->interp
+                                                       : ShaderV2::FragmentInterface{},
+                                  reason)) {
         refuse(std::move(reason));
         return;
     }
     if (vs_module != nullptr) {
         selection.modules[u32(Shader::SwStage::Vertex)] = vs_module->module;
         key.stage_hashes[u32(Shader::SwStage::Vertex)] = vs_key;
+        selection.v2_backing[u32(Shader::SwStage::Vertex)] =
+            old_hashes[u32(Shader::SwStage::Vertex)];
         stages |= 1u << u32(Shader::SwStage::Vertex);
     }
     if (fs_module != nullptr) {
         selection.modules[u32(Shader::SwStage::Fragment)] = fs_module->module;
         key.stage_hashes[u32(Shader::SwStage::Fragment)] = fs_key;
+        selection.v2_backing[u32(Shader::SwStage::Fragment)] =
+            old_hashes[u32(Shader::SwStage::Fragment)];
         stages |= 1u << u32(Shader::SwStage::Fragment);
     }
     key.v2_stages = stages;
@@ -608,6 +760,9 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     selection.v2_descriptors[u32(Shader::SwStage::Fragment)] = fs_module != nullptr
                                                                    ? &fs_module->descriptors
                                                                    : nullptr;
+    if (worker) {
+        return; // the key is all that is prepared; the GPU thread counts and logs
+    }
     ShaderV2::NotePair(true, {});
     // Which pair first drew on v2: the allowlist for a limited run comes from these lines.
     static std::mutex log_mutex;
@@ -667,12 +822,8 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
     SetObjectName(instance.GetDevice(), module, GetShaderName(info.hw_stage, info.pgm_hash, perm_idx));
     // BB_SHADER_V2=shadow: translate the same program with v2 and validate the module; the
-    // result is never bound. Off by default, so nothing is paid on the normal path. The wave
-    // size is the one the runtime's pipeline would ask for: requiredSubgroupSize = 64 when the
-    // device has subgroup-size control (Wave64), otherwise its default (32 on NVIDIA, where v2
-    // refuses).
-    const u32 subgroup_size = instance.IsSubgroupSize64Supported() ? 64 : instance.SubgroupSize();
-    ShaderV2Shadow::Try(info, runtime_info, code, subgroup_size);
+    // result is never bound. Off by default, so nothing is paid on the normal path.
+    ShaderV2Shadow::Try(info, runtime_info, code);
     return module;
 }
 

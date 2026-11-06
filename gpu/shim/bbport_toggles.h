@@ -123,6 +123,8 @@ inline std::atomic<std::uint64_t> bound_in_place_written_bytes{0};
 /// (over the bus on a discrete GPU), [1] a VRAM copy or the stream buffer; vertex streams and
 /// index buffers as bound (sizes of the draw's ranges, not unique bytes).
 inline std::atomic<std::uint64_t> vertex_bytes[2]{}, index_bytes[2]{}, geometry_draws{0};
+/// BB_STREAM_STATS: v2 binder copies into the stream ring (flattened user data, tables).
+inline std::atomic<std::uint64_t> v2_flat_bytes{0}, v2_table_bytes{0}, v2_table_copies{0};
 /// Command processor writes put into the GPU's VRAM data (no readback); blocks whose GPU data went
 /// back to the game's memory before moving in place; downloads of GPU data (readbacks).
 inline std::atomic<std::uint64_t> gpu_data_updates{0}, copied_back_blocks{0}, readbacks{0};

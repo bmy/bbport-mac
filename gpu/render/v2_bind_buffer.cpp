@@ -13,16 +13,51 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 #include "buffers/buffer_cache.h"
+#include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "render/shader_v2.h"
 #include "render/v2_bind_tables.h"
+#include "render/v2_set_skip.h"
+#include "shim/bbport_guest_memory.h"
 #include "shader/v2/plan/plan.h"
 #include "vulkan/instance.h"
 
 namespace Vulkan {
 namespace {
+
+/// The same V# bound by the next draw (an object's palette, a program's argument buffer) resolves
+/// through the same ObtainBuffer answer. The descriptor is remembered while the guest bytes and
+/// the residency mapping are unchanged; a new submission starts over (the stream ring, the
+/// residency housekeeping and the packet's first binding are the cache's own fresh start).
+struct BufferMemo {
+    Gcn::Buffer sharp{};
+    u64 size = 0;
+    const VideoCore::Buffer* buffer = nullptr;
+    u64 offset = 0;
+    u64 epoch = 0;
+    u64 generation = 0;
+    u64 tick = 0;
+    bool valid = false;
+};
+
+constexpr u32 BufferMemoSlots = 512;
+
+u64 MixBinding(u64 h, u64 v) {
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    return h * 0xFF51AFD7ED558CCDull;
+}
+
+BufferMemo& BufferMemoSlot(const Gcn::Buffer& sharp) {
+    // On the heap: see ImageMemoSlot. Static TLS comes out of every guest thread's stack.
+    static thread_local std::unique_ptr<std::array<BufferMemo, BufferMemoSlots>> slots;
+    if (!slots) {
+        slots = std::make_unique<std::array<BufferMemo, BufferMemoSlots>>();
+    }
+    return (*slots)[(sharp.base_address >> 4) & (BufferMemoSlots - 1)];
+}
 
 /// Whether this stage may use Shader::PushData::buf_offsets for its v2 buffer slots. The old
 /// backend indexes the same array by its own buffer binding, so a nonzero v2 offset could land
@@ -47,8 +82,12 @@ bool V2OffsetsExclusive(const Pipeline& pipeline, const Shader::Info& stage) {
 
 void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stage, std::span<const u32> flat,
                               const ShaderV2::DescriptorBinding& resource,
-                              u32& set_write_index) {
-    std::array<u32, 8> dwords{};
+                              u32& set_write_index, const PreparedStage* prepared,
+                              DrawBindingContext& ctx) {
+    auto& set_writes = ctx.set_writes;
+    auto& buffer_infos = ctx.buffer_infos;
+    // Only the V#'s own four words are read: the rest is not initialized (the hot path).
+    std::array<u32, 8> dwords;
     bool readable = true;
     if (resource.table_mask != 0) {
         // The v2-tables slice: a V#/T#/S# stored in a guest constant table is read through the
@@ -74,18 +113,25 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
     // values), otherwise from the BufferCache. Both are reproduced here: the ring slice already
     // starts at the base, and ObtainBuffer's descriptor must too.
     Gcn::Buffer sharp{};
-    std::memcpy(&sharp, dwords.data(), sizeof(sharp));
+    std::memcpy(&sharp, dwords.data(),
+                std::min(sizeof(sharp), size_t(resource.dwords) * sizeof(u32)));
     // The old path's BufferResource of this V#: it carries the cache flags (a texel buffer) and
-    // the ring index the v2 plan does not have.
+    // the ring index the v2 plan does not have. The prepared stage's sharps are the same words
+    // read by a worker from this draw's flattened user data (validated by TryPreparedPipeline),
+    // so a prepared draw skips the guest read per buffer.
     u32 buffer_index = ~0u;
     const Shader::BufferResource* buffer_desc = nullptr;
+    const bool prepared_sharps =
+        prepared != nullptr && prepared->buffer_sharps != nullptr &&
+        prepared->num_buffers == stage.buffers.size();
     for (u32 i = 0; i < stage.buffers.size(); ++i) {
         const auto& candidate = stage.buffers[i];
         if (candidate.IsSpecial()) {
             continue;
         }
-        if (const Gcn::Buffer candidate_sharp = candidate.GetSharp(stage);
-            std::memcmp(&candidate_sharp, &sharp, sizeof(sharp)) == 0) {
+        const Gcn::Buffer candidate_sharp =
+            prepared_sharps ? prepared->buffer_sharps[i] : candidate.GetSharp(stage);
+        if (std::memcmp(&candidate_sharp, &sharp, sizeof(sharp)) == 0) {
             buffer_index = i;
             buffer_desc = &candidate;
             break;
@@ -122,21 +168,62 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
                         ring != nullptr ? "ring" : "range");
         }
     }
+    u64 resolved = 0;
     if (ring != nullptr) {
         // The same slice the old path's BindBuffers binds for this buffer; no bound_buffers
         // entry or barrier, as there.
         buffer_infos.emplace_back(RingHandle(ring->ring), ring->offset, ring->size);
+        if (V2SetSkip::CensusEnabled()) {
+            // A ring copy is identified by its ring slot and extent: stage A's copy decides
+            // what the GPU reads, not the V# words alone.
+            const u64 h = MixBinding(1, ring->ring);
+            resolved = MixBinding(MixBinding(h, ring->offset), ring->size);
+        }
+        if (V2SetSkip::SkipEnabled()) {
+            V2SetSkip::NoteBufferUse(u32(stage.sw_stage), nullptr, 0, 0, address, 0, 0, 0,
+                                     ring->ring, ring->offset, ring->size, buffer_index,
+                                     resource.offset_index, 0, false, false);
+        }
     } else {
+        const bool is_written = buffer_desc != nullptr && buffer_desc->is_written;
+        const bool is_texel = buffer_desc != nullptr && buffer_desc->is_formatted;
+        const u64 alignment = instance.StorageMinAlignment();
         const VideoCore::Buffer* buffer = nullptr;
         u64 offset = 0;
+        u64 adjust = 0;
+        bool buffer_reusable = false;
         if (address != 0 && size != 0) {
-            std::tie(buffer, offset) = buffer_cache.ObtainBuffer(
-                address, u32(size), buffer_desc != nullptr && buffer_desc->is_written,
-                buffer_desc != nullptr && buffer_desc->is_formatted);
+            auto& memo = BufferMemoSlot(sharp);
+            const u64 tick = scheduler.CurrentTick();
+            const u64 epoch = BbMem::cpu_change_epoch.load(std::memory_order_acquire);
+            const u64 generation = buffer_cache.BindingGeneration();
+            // Only a stream copy is memoized: ObtainBuffer's other answer can be a VRAM write
+            // shadow or a layer mirror whose lifetime the residency generation alone does not
+            // describe, while the stream path holds no housekeeping to skip.
+            const bool reusable = !is_written && !is_texel && !BbGuestMemory::LayerMemory();
+            if (reusable && memo.valid && memo.tick == tick && memo.epoch == epoch &&
+                memo.generation == generation && memo.size == size &&
+                std::memcmp(&memo.sharp, &sharp, sizeof(sharp)) == 0 &&
+                !buffer_cache.IsRegionGpuModified(address, size)) {
+                buffer = memo.buffer;
+                offset = memo.offset;
+                buffer_reusable = true;
+            } else {
+                std::tie(buffer, offset) = buffer_cache.ObtainBuffer(
+                    address, u32(size), is_written, is_texel);
+                const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                adjust = offset - offset_aligned;
+                // Only a descriptor that needs no push-constant offset is reused (that depends
+                // on the draw's other stages, not on the V#).
+                if (reusable && adjust == 0 && buffer == &buffer_cache.GetStreamBuffer()) {
+                    memo = {sharp, size, buffer, offset, epoch, generation, tick, true};
+                    buffer_reusable = true;
+                } else {
+                    memo.valid = false;
+                }
+            }
         }
-        const u64 alignment = instance.StorageMinAlignment();
         const u64 offset_aligned = Common::AlignDown(offset, alignment);
-        const u64 adjust = offset - offset_aligned;
         // The module adds PushData::buf_offsets[slot] to every address (spirv_memory.cpp
         // BufferAddress), the way the old backend's DefineBufferProperties does, so the
         // descriptor can start at the alignment. A mixed pair's old stage writes the same bytes
@@ -144,19 +231,19 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
         // draw binds buffers.
         const bool offset_ok = adjust == 0 || V2OffsetsExclusive(pipeline, stage);
         if (buffer != nullptr && offset_ok) {
-            // The module indexes buf_offsets by its Plan slot; binding is the layout binding
-            // (BindingBase + slot) the old backend's range forced above it.
-            push_data.AddOffset(resource.binding - ShaderV2::BindingBase, u32(adjust));
+            // The module reads the same stage-split index (spirv_interface.cpp BufferOffset):
+            // a vertex stage counts down from NUM_BUFFERS - 1 like the old backend's slots.
+            ctx.push_data.AddOffset(resource.offset_index, u32(adjust));
             // The old path's descriptor: min(size + adjust, buffer->SizeBytes() -
             // offset_aligned). No 1 MiB cap: a larger range binds like any other.
             buffer_infos.emplace_back(
                 buffer->Handle(), offset_aligned,
                 std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
-            bound_buffers.emplace_back(buffer, offset, size, false, address);
+            ctx.bound_buffers.emplace_back(buffer, offset, size, false, address);
             if (InPlaceReads::Enabled()) {
                 InPlaceReads::Note(address, size, scheduler.CurrentTick(), stage.pgm_hash, 0);
             }
-            needs_barrier |=
+            ctx.needs_barrier |=
                 runtime.IsBufferAccessed(buffer, offset, size, false) ||
                 runtime.PagedReadNeedsBarrier(address, size);
         } else {
@@ -172,6 +259,33 @@ void Rasterizer::BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stag
             }
             buffer_infos.emplace_back(VK_NULL_HANDLE, 0, vk::DeviceSize(VK_WHOLE_SIZE));
         }
+        if (V2SetSkip::CensusEnabled()) {
+            // The same V# words can still resolve elsewhere (a new residency generation, a
+            // cached stream copy): the census counts a V# only when its binding is the same too.
+            u64 h = MixBinding(buffer != nullptr ? 2 : 3,
+                               u64(reinterpret_cast<uintptr_t>(buffer)));
+            h = MixBinding(h, offset);
+            h = MixBinding(h, size);
+            h = MixBinding(h, u64(is_written) | (u64(is_texel) << 1));
+            h = MixBinding(h, scheduler.CurrentTick());
+            h = MixBinding(h, BbMem::cpu_change_epoch.load(std::memory_order_acquire));
+            h = MixBinding(h, buffer_cache.BindingGeneration());
+            resolved = h;
+        }
+        if (V2SetSkip::SkipEnabled()) {
+            V2SetSkip::NoteBufferUse(u32(stage.sw_stage), buffer, offset, size, address,
+                                     scheduler.CurrentTick(),
+                                     BbMem::cpu_change_epoch.load(std::memory_order_acquire),
+                                     buffer_cache.BindingGeneration(), ~0u, 0, 0, buffer_index,
+                                     resource.offset_index, u8(adjust),
+                                     buffer != nullptr && offset_ok, buffer_reusable);
+        }
+    }
+    if (V2SetSkip::CensusEnabled() || V2SetSkip::SkipEnabled()) {
+        V2SetSkip::NoteDescriptor(
+            u32(stage.sw_stage), V2SetSkip::SlotKind::StorageBuffer, resource.binding, readable,
+            std::span<const u32>{dwords.data(), std::min<u32>(resource.dwords, 8)},
+            resource.table_mask != 0, resolved);
     }
     set_writes[set_write_index++] = vk::WriteDescriptorSet{
         .dstBinding = resource.binding,

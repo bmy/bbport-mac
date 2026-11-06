@@ -31,6 +31,7 @@
 
 #include "render/pipeline.h"
 #include "render/pipeline_select_memo.h"
+#include "render/shader_v2.h"
 #include "shader/profile.h"
 #include "shader/recompiler.h"
 #include "shader/specialization.h"
@@ -99,12 +100,12 @@ struct DrawIndirectParams {
 };
 
 /// BB_SHADER_V2=on: one program's module from the v2 translator, kept in memory only, with the
-/// descriptor layout the module was generated for (bindings are Plan slots above
-/// ShaderV2::BindingBase; the runtime binder rebuilds each sharp from the flattened user data).
+/// descriptor layout the module was generated for (bindings are Plan slots; the runtime binder
+/// rebuilds each sharp from the stage's flattened user data).
 struct V2ProgramModule {
     vk::ShaderModule module;
     std::vector<ShaderV2::DescriptorBinding> descriptors;
-    u32 interp_inputs = 0; ///< Generated::interp_inputs (fragment stage's attributes)
+    ShaderV2::FragmentInterface interp; ///< Generated::interp (fragment stage's VINTRP slots)
 };
 
 /// BB_SHADER_V2=on: one program's module from the v2 translator, kept in memory only, with the
@@ -119,6 +120,9 @@ struct PipelineSelection {
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
     /// The v2 stages' draw-time descriptor sources (PipelineCache::v2_modules entries).
     std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors{};
+    /// The old permutation hash (ShaderMeta) each v2 stage's selection came from: saved with
+    /// the pipeline so a preload restores the Program::info and draw state (v2_backing).
+    std::array<u64, MaxShaderStages> v2_backing{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
@@ -271,13 +275,16 @@ private:
                                    Shader::Backend::Bindings& binding);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
-    /// BB_SHADER_V2=on: translates a program for the v2 runtime adapter once and keeps the module
-    /// (keyed by program, stage and the stage's draw state). Refusals are counted by ShaderV2.
+    /// BB_SHADER_V2=on: translates a program for the v2 runtime adapter once and keeps the
+    /// module (keyed by program, stage and the stage's draw state). Refusals are counted by
+    /// ShaderV2. A vertex module needs the fetch shader state; without it the module cannot be
+    /// equivalent and is not built.
     void CompileV2Module(const Shader::Info& info, std::span<const u32> code, u64 stage_state,
-                         const GcnV2::Spirv::VertexStageInfo* vertex);
-    /// The v2 module of a program and stage, or null when the gate refused it.
-    [[nodiscard]] const V2ProgramModule* FindV2Module(u64 pgm_hash, u32 sw_stage,
-                                                      u64 stage_state) const;
+                         const GcnV2::Spirv::VertexStageInfo* vertex,
+                         const GcnV2::Spirv::FragmentStageInfo* fragment);
+    /// The v2 module by PipelineStore::ShaderV2ModuleKey (a pipeline key's stage hash); null
+    /// when the translator refused it.
+    [[nodiscard]] const V2ProgramModule* FindV2ModuleByKey(u64 key) const;
     /// The pair half of the v2 gate: both stages' modules exist and fit this draw's state, so the
     /// selection swaps them in and marks the pipeline key. Counts refusals by reason.
     void TryV2Stages(PipelineSelection& sel);
@@ -290,7 +297,8 @@ private:
     /// A preloaded graphics pipeline still to create (WarmUp creates them on several threads).
     using PreloadJob = std::pair<GraphicsPipelineKey, std::function<std::unique_ptr<GraphicsPipeline>()>>;
     bool LoadGraphicsPipeline(Serialization::Archive& ar, std::vector<PreloadJob>& jobs);
-    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
+    bool LoadPipelineStage(Serialization::Archive& ar, size_t stage,
+                           const Shader::StageSpecialization** spec = nullptr);
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -314,8 +322,11 @@ private:
     const PreparedDraw* used_prepared = nullptr;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
-    /// BB_SHADER_V2=on: modules of programs that fit the slice, by HashCombine(pgm_hash, stage).
+    /// BB_SHADER_V2=on: modules of programs that fit the slice, by ShaderV2ModuleKey(stage
+    /// hash). The GPU thread inserts; draw-preparation workers read (the entries never move and
+    /// are never erased, so a returned pointer stays valid).
     std::unordered_map<u64, V2ProgramModule> v2_modules;
+    mutable std::shared_mutex v2_mutex;
     std::unordered_set<u64> v2_checked;
     PipelineSelection sel{}; ///< GPU thread selection state
     ComputePipelineKey compute_key{};

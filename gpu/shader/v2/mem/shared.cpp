@@ -137,6 +137,13 @@ void Emitter::EmitSharedMemory(const GcnV2::Inst& inst) {
         }
     }
 
+    if (info.kind == MemKind::SharedAtomic && block != nullptr && block->divergent) {
+        // Same reason as a buffer atomic: a lane outside EXEC executes the SPIR-V atomic too,
+        // with the register payload of the old (undefined) value, unless it is masked.
+        info.exec_arg = u8(args.size());
+        args.push_back(Exec());
+    }
+
     if (info.kind == MemKind::SharedStore) {
         AddMemoryVoid(inst, info, args);
         return;

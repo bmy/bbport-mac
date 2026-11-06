@@ -296,11 +296,15 @@ void Emitter::TranslateScalar(const GcnV2::Inst& inst) {
     }
     if (name.find("SAVEEXEC") != std::string_view::npos) {
         const u32 old_exec = Exec();
-        u32 source = src(0, Type::B64);
+        const u32 source = src(0, Type::B64);
         write(old_exec);
+        // S_ANDN2_SAVEEXEC_B64 is EXEC = S0 & ~EXEC and S_ORN2_SAVEEXEC_B64 is
+        // EXEC = S0 | ~EXEC: the negated operand is the old EXEC, not S0 (the old frontend's
+        // S_SAVEEXEC_B64 negates `exec` for NegateMode::Src1).
+        u32 mask = old_exec;
         if (name.find("ANDN2") != std::string_view::npos ||
             name.find("ORN2") != std::string_view::npos) {
-            source = Emit(Op::Not, Type::B64, true, {source});
+            mask = Emit(Op::Not, Type::B64, true, {mask});
         }
         const bool is_or = name.find("_OR") != std::string_view::npos ||
                            name.find("ORN2") != std::string_view::npos ||
@@ -308,7 +312,7 @@ void Emitter::TranslateScalar(const GcnV2::Inst& inst) {
                            name.find("XNOR") != std::string_view::npos;
         const bool is_xor = name.find("XOR") != std::string_view::npos;
         u32 result = Emit(is_or ? Op::Or : (is_xor ? Op::Xor : Op::And), Type::B64, true,
-                          {old_exec, source});
+                          {mask, source});
         if (name.find("NAND") != std::string_view::npos ||
             name.find("NOR") != std::string_view::npos ||
             name.find("XNOR") != std::string_view::npos) {

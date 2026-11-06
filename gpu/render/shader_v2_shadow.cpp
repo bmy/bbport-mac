@@ -3,9 +3,7 @@
 // bbport translator v2, step 8: BB_SHADER_V2=shadow. The game compiles a program with the old
 // translator; this runs the same guest code through v2/decode, cfg, ir, plan and spirv with the
 // draw's export map, validates the module and throws it away. Counters answer one question:
-// what keeps v2 from being connected to the runtime on real game data. The shader recipe import
-// translates most programs in a worker process before the game compiles them, so the hook sees
-// them only with BB_PIPELINE_CACHE=0 (the import is off, every program comes through here).
+// what keeps v2 from being connected to the runtime on real game data.
 #include "render/shader_v2_shadow.h"
 
 #include <algorithm>
@@ -22,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "render/shader_v2.h"
 #include "shim/bb_env.h"
 #include "shader/info.h"
 #include "shader/runtime_info.h"
@@ -44,16 +43,8 @@ namespace {
 
 constexpr u32 PrintEvery = 32;
 
-/// The v2 ABI's user-data bindings (render/shader_v2.h in the runtime slice): the vertex and
-/// fragment records both live at the top of set 0. The shadow must read the same record the
-/// runtime adapter would bind, so the module it validates is the module the game would use.
-constexpr u32 UserDataBindingVertex = 65534;
-constexpr u32 UserDataBindingFragment = 65535;
-
-/// What this shadow run is keyed by: the program, the stage and the draw's POS1..3 map. Two
-/// compilations that agree on these run v2 once; the rest of the old specialization does not
-/// reach v2. A real v2 pipeline key would also need the resolved V# formats and the
-/// geometry/compute state (pipeline.h).
+/// What a v2 module would be keyed by: the program, the stage and the draw's POS1..3 map.
+/// Two compilations that differ only in the old specialization run v2 once.
 struct RunKey {
     u64 hash;
     u8 stage;
@@ -74,7 +65,6 @@ struct Stats {
     u64 generated = 0;
     u64 valid = 0;
     u64 invalid = 0;
-    u64 unchecked = 0; ///< generated, but the build has no SPIRV-Tools to validate them
     u64 words = 0;
     u64 shadow_ns = 0;
     std::map<std::string, u64> refused;
@@ -83,17 +73,14 @@ struct Stats {
     std::set<std::string> printed_reasons;
 };
 
-// Deliberately never destroyed: the exit summary is an atexit handler registered before these
-// objects are constructed, so their destructors would run first and the handler would read a
-// destroyed map and lock a destroyed mutex.
 Stats& State() {
-    static Stats* stats = new Stats();
-    return *stats;
+    static Stats stats;
+    return stats;
 }
 
 std::mutex& StateMutex() {
-    static std::mutex* mutex = new std::mutex();
-    return *mutex;
+    static std::mutex mutex;
+    return mutex;
 }
 
 /// A short key for the refusal classes of tools/spirv_check.cpp: the reason alone for most,
@@ -126,14 +113,12 @@ void PrintSummaryLocked(const char* when) {
         return total == 0 ? 0.0 : 100.0 * double(part) / double(total);
     };
     std::printf("V2 shadow (%s): %llu programs, %llu runs (vs %llu, ps %llu, other stage %llu), "
-                "generated %llu (%.2f%%), valid %llu, invalid %llu, unchecked %llu, words %llu, "
-                "%.2f ms/run\n",
+                "generated %llu (%.2f%%), valid %llu, invalid %llu, words %llu, %.2f ms/run\n",
                 when, (unsigned long long)s.programs, (unsigned long long)s.runs,
                 (unsigned long long)s.vertex, (unsigned long long)s.fragment,
                 (unsigned long long)s.other_stage, (unsigned long long)s.generated,
                 percent(s.generated, s.runs), (unsigned long long)s.valid,
-                (unsigned long long)s.invalid, (unsigned long long)s.unchecked,
-                (unsigned long long)s.words,
+                (unsigned long long)s.invalid, (unsigned long long)s.words,
                 s.runs == 0 ? 0.0 : double(s.shadow_ns) / 1e6 / double(s.runs));
     if (s.refused.empty()) {
         return;
@@ -161,17 +146,12 @@ void Bootstrap() {
         std::atexit(PrintSummaryAtExit);
         std::printf("V2 shadow: BB_SHADER_V2=shadow, every compiled program is also translated by "
                     "v2 and validated; the result is not used\n");
-        if (!GcnV2::ValidationAvailable()) {
-            std::printf("V2 shadow: SPIRV-Tools is not linked, generated modules are counted as "
-                        "unchecked, not valid\n");
-        }
         return true;
     }();
     (void)registered;
 }
 
-/// StateMutex() must be held: it updates Stats and prints.
-void NoteRefusalLocked(const std::string& key, u64 hash, const char* detail) {
+void NoteRefusal(const std::string& key, u64 hash, const char* detail) {
     Stats& s = State();
     ++s.refused[key];
     if (s.printed_reasons.size() < 24 && s.printed_reasons.insert(key).second) {
@@ -249,18 +229,14 @@ GcnV2::Spirv::VertexExportMap ExportMapFromRuntimeInfo(const Shader::RuntimeInfo
 }
 
 void Try(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
-         std::span<const u32> code, u32 subgroup_size) {
+         std::span<const u32> code) {
     if (!Enabled() || code.empty()) {
         return;
     }
     Bootstrap();
 
     const u8 stage_key = u8(info.hw_stage);
-    // In the LsHs mode HwStage::Vertex is the domain shader (pipeline_key.cpp), not a vertex
-    // shader: v2 refuses Stage::Domain, and translating the program as a vertex shader would
-    // validate a module no runtime pipeline could exist for.
-    const bool vertex = info.hw_stage == Shader::HwStage::Vertex &&
-                        info.sw_stage == Shader::SwStage::Vertex;
+    const bool vertex = info.hw_stage == Shader::HwStage::Vertex;
     const bool fragment = info.hw_stage == Shader::HwStage::Fragment;
     if (!vertex && !fragment) {
         const RunKey key{info.pgm_hash, stage_key, {}};
@@ -274,9 +250,7 @@ void Try(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
             ++s.programs;
             ++s.other_stage;
         }
-        NoteRefusalLocked(info.sw_stage == Shader::SwStage::TessellationEval ? "stage:domain"
-                                                                            : "stage",
-                          info.pgm_hash, nullptr);
+        NoteRefusal("stage", info.pgm_hash, nullptr);
         return;
     }
 
@@ -305,16 +279,6 @@ void Try(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
         }
     }
 
-    // GCN's EXEC mask, ballot and MBCNT are 64 lanes wide; a 32-lane wave (NVIDIA) would make
-    // those programs silently wrong. The runtime creates v2 pipelines with
-    // requiredSubgroupSize = 64, so the shadow only translates what that pipeline could run.
-    if (subgroup_size != 64) {
-        const std::string wave = subgroup_size == 0 ? "unknown" : std::to_string(subgroup_size);
-        std::scoped_lock lock{StateMutex()};
-        NoteRefusalLocked("subgroup_size", info.pgm_hash, wave.c_str());
-        return;
-    }
-
     const auto start = std::chrono::steady_clock::now();
     std::string refusal;
     std::string detail;
@@ -324,11 +288,12 @@ void Try(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
 
     // The same user-data binding the runtime adapter would use for this stage, so the shadow
     // module is the one that would be bound.
-    const u32 ud_binding = stage == GcnV2::Spirv::Stage::Vertex ? UserDataBindingVertex
-                                                                : UserDataBindingFragment;
+    const u32 ud_binding = stage == GcnV2::Spirv::Stage::Vertex
+                               ? ShaderV2::UserDataBindingVertex
+                               : ShaderV2::UserDataBindingFragment;
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, stage == GcnV2::Spirv::Stage::Vertex ? &export_map : nullptr,
-                         subgroup_size, nullptr, ud_binding);
+                         0, nullptr, ud_binding);
     if (!translation.ok) {
         GcnV2::Spirv::Error error;
         error.reason = translation.reason;
@@ -338,17 +303,11 @@ void Try(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
     } else {
         generated = true;
         words = translation.spirv.size();
-        if (!GcnV2::ValidationAvailable()) {
-            // A Windows cross-build has no SPIRV-Tools: the module is generated but not checked,
-            // and the summary says so instead of calling every module invalid.
-            refusal = "unchecked";
-        } else {
-            std::string validation;
-            valid = GcnV2::ValidateModule(translation.spirv, validation);
-            if (!valid) {
-                refusal = "invalid";
-                detail = Trim(validation);
-            }
+        std::string validation;
+        valid = GcnV2::ValidateModule(translation.spirv, validation);
+        if (!valid) {
+            refusal = "invalid";
+            detail = Trim(validation);
         }
     }
 
@@ -362,14 +321,10 @@ void Try(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
     s.valid += valid ? 1 : 0;
     s.words += words;
     if (generated && !valid) {
-        if (GcnV2::ValidationAvailable()) {
-            ++s.invalid;
-        } else {
-            ++s.unchecked;
-        }
+        ++s.invalid;
     }
     if (!refusal.empty()) {
-        NoteRefusalLocked(refusal, info.pgm_hash, detail.c_str());
+        NoteRefusal(refusal, info.pgm_hash, detail.c_str());
     }
     if (s.runs % PrintEvery == 0) {
         PrintSummaryLocked("progress");

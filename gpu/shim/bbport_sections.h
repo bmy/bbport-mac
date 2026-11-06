@@ -43,6 +43,12 @@ enum Id : std::uint32_t {
     MotionGate,    ///< object motion: whether a gated draw moved
     MotionIndex,   ///< object motion: the index range
     MotionPrepare, ///< object motion: the draw's history slot
+    V2Bind,        ///< a v2 stage's BindV2Descriptors
+    V2Flat,        ///< its flattened user data copied into the stream buffer
+    V2Table,       ///< its constant-table descriptors (snapshots and live copies)
+    V2Resolve,     ///< V2BindTables::Resolve per descriptor
+    V2Image,       ///< its sampled image and sampler descriptors
+    V2Buffer,      ///< its read-only V# descriptors
     // The GPU command thread (stage A), per draw handed over.
     ADraw,         ///< Rasterizer::Draw: the pipeline selection and the hand-over
     APipeline,     ///< PipelineCache::GetGraphicsPipeline

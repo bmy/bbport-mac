@@ -43,14 +43,29 @@ enum class Basic : u8 {
     F64,
 };
 
+/// The interpolation decorations of a fragment input. The old backend derives them from the
+/// barycentric VGPR a V_INTERP_P2 reads (vector_interpolation.cpp, InterpolationOf); the barycentric
+/// kinds map to these two qualifiers.
+enum class InterpPrimary : u8 {
+    Smooth,
+    NoPerspective,
+    Flat,
+};
+enum class InterpAux : u8 {
+    None,
+    Centroid,
+    Sample,
+};
+
 class Builder {
 public:
     Builder(const Ir::Program& program, const Cfg::Program& cfg,
             const Cfg::Dominators& dominators, const Cfg::Tree& tree, const Plan::Plan& plan,
             Stage stage, const VertexExportMap* exports, u32 subgroup_size,
             const ComputeInfo* compute, const GeometryInfo* geometry,
-            const TessellationInfo* tess, u32 user_data_binding,
-            const VertexStageInfo* vertex, u32 resource_binding_base);
+            const TessellationInfo* tess, u32 user_data_binding, u32 user_data_mask,
+            bool user_data_vertex, bool buffer_offsets, const VertexStageInfo* vertex,
+            const FragmentStageInfo* fragment);
 
     [[nodiscard]] bool Run(std::vector<u32>& out, Error* error);
 
@@ -70,6 +85,17 @@ private:
     Sirit::Id SpecConstantU32(u32 spec_id);
     Sirit::Id ConstBool(bool value);
     Sirit::Id ConstF32(float value);
+    /// Integer add/multiply with the translation-time constants folded: an address built from
+    /// immediates stays one OpConstant, so the access chain names a constant index (the old
+    /// backend's form, which the driver combines into vector loads).
+    Sirit::Id AddU32(Sirit::Id left, Sirit::Id right);
+    Sirit::Id MulU32(Sirit::Id left, Sirit::Id right);
+    /// The bits of a u32 constant emitted by this builder.
+    bool WordConstant(Sirit::Id value, u32& bits) const;
+    /// The push-data slot of a user-data SGPR, when the stage's push block carries it.
+    bool UserDataSlot(u32 index, u32& slot) const;
+    /// A user-data dword: the push constant when the slot exists, the flattened record otherwise.
+    Sirit::Id UserDataWord(u32 index);
     Sirit::Id As(Sirit::Id value, Sirit::Id type);
     Sirit::Id NoteType(Sirit::Id value, Sirit::Id type);
     Sirit::Id SpvTypeOf(Sirit::Id value) const;
@@ -102,6 +128,9 @@ private:
 
     Sirit::Id ExitLabel();
     Sirit::Id CfgLabel(u32 cfg_block);
+    /// The block's entry label, or the merge label of the last EXEC guard opened in it: after a
+    /// guard, that merge (not the entry label) is the predecessor of every successor block.
+    Sirit::Id BlockExit(u32 cfg_block);
     Sirit::Id BranchTarget(u32 from_cfg, u32 to_cfg);
     [[nodiscard]] bool IsLoopHeader(u32 cfg_block) const;
     Sirit::Id ContinueLabel(u32 header);
@@ -122,6 +151,16 @@ private:
     void EmitPhis(const Ir::Block& block);
     void EmitTerminator(const Ir::Block& block);
     void PatchPhis();
+    /// The whole-function state machine (irreducible or non-single-entry flow): a loop whose
+    /// body switches on a per-invocation state variable. Values that cross a block boundary
+    /// (including every phi) live in Function variables because the switch makes every case a
+    /// successor of the dispatch block, not of the block that defined the value.
+    void CollectStateMachineSpills();
+    void DeclareStateMachine();
+    void EmitStateMachinePhis(const Ir::Block& block);
+    void EmitStateMachineTerminator(const Ir::Block& block);
+    u32 StateOf(u32 cfg_block) const;
+    Sirit::Id BranchCondition(const Ir::Block& block);
 
     // ---------------------------------------------------------------------------------------
     // Instructions.
@@ -131,7 +170,8 @@ private:
     [[nodiscard]] bool EmitAlu(const Ir::Block& block, const Ir::Inst& inst);
     [[nodiscard]] bool EmitMemory(const Ir::Block& block, const Ir::Inst& inst,
                                   const Ir::MemInfo& mem);
-    [[nodiscard]] bool EmitExport(const Ir::Inst& inst, const Ir::MemInfo& mem);
+    [[nodiscard]] bool EmitExport(const Ir::Block& block, const Ir::Inst& inst,
+                                  const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem);
@@ -154,6 +194,20 @@ private:
                           Sirit::Id value);
     void StoreSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
                        u32 bytes, Sirit::Id value);
+    /// A store under a narrowed EXEC writes only for the lanes the mask names: SPIR-V has no
+    /// per-lane execution mask, so the store(s) go into a selection on the lane's bit. The
+    /// register writeback is masked differently (LaneSelect), so this is the memory half.
+    /// Returns false when the mask operand is missing; `merge` is zero when no guard was opened.
+    /// `body` and `from` (optional) receive the guard's then block and the block it branched
+    /// from, so an atomic can merge its old value back through a phi with zero for the lanes
+    /// that did not run it.
+    [[nodiscard]] bool BeginExecGuard(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                      Sirit::Id& merge, Sirit::Id* body = nullptr,
+                                      Sirit::Id* from = nullptr);
+    void EndExecGuard(Sirit::Id merge);
+    /// Closes the guard and returns the atomic's old value for the active lanes, zero for the
+    /// others, through an OpPhi in the merge block. Without a guard, `value` is returned as is.
+    Sirit::Id EndExecGuardValue(Sirit::Id merge, Sirit::Id body, Sirit::Id from, Sirit::Id value);
     Sirit::Id ReadComponentConversion(Sirit::Id value, Gcn::NumberConversion conversion);
     Sirit::Id WriteComponentConversion(Sirit::Id value, Gcn::NumberConversion conversion);
     Sirit::Id UfloatToF32(u32 mantissa_bits, Sirit::Id bits);
@@ -248,6 +302,20 @@ private:
     /// The entry value of a vertex-class VGPR: an attribute the fetch shader loads, or the old
     /// prologue's vertex/instance id (v0..v3).
     Sirit::Id VertexInputValue(u32 vgpr);
+    /// The entry value of a fragment VGPR: the old prologue's SPI_PS_INPUT_ADDR allocations
+    /// (barycentrics, position, front face, ancillary, coverage). VGPRs the prologue leaves
+    /// untouched are undef.
+    Sirit::Id FragmentInputValue(u32 vgpr);
+    /// The barycentric builtin of one allocated prologue VGPR, as SPI_PS_INPUT_ADDR maps it.
+    Sirit::Id FragmentBarycentricValue(spv::BuiltIn builtin, u32 comp);
+    /// Resolves the interpolation qualifiers of the fragment program's V_INTERP_P2 instructions
+    /// from their barycentric source VGPRs (the old translator's Info::fs_interpolation).
+    [[nodiscard]] bool CollectInterpQualifiers();
+    /// A fragment input builtin (FragCoord, FrontFacing, ...), declared once per module.
+    Sirit::Id FragmentBuiltin(spv::BuiltIn builtin, Sirit::Id type);
+    /// FragCoord scaled back to the native framebuffer (PushData::scene_size), as the old
+    /// backend's GetAttribute does.
+    Sirit::Id FragCoordComponent(u32 comp);
     Sirit::Id VertexAttributeVar(const VertexInputAttribute& attribute);
     Sirit::Id VertexAttributeComponent(const VertexInputAttribute& attribute, u32 component);
     Sirit::Id VertexBuiltin(spv::BuiltIn builtin);
@@ -260,7 +328,7 @@ private:
     /// UiComposition::EdgeParam: a vertex on the game's 16:9 screen edge goes to the output's
     /// edge (emit_spirv_special.cpp, EmitUiEdgeStretch).
     void EmitUiEdgeStretch();
-    Sirit::Id InterpInputVar(u32 attr);
+    Sirit::Id InterpInputVar(u32 location, InterpPrimary primary, InterpAux aux);
     Sirit::Id GeometryInputVar(u32 location);
     Sirit::Id GeometryInputComponent(u32 location, Sirit::Id vertex, u32 component);
     Sirit::Id GeometryPosition(Sirit::Id vertex, u32 component);
@@ -303,6 +371,7 @@ private:
     const GeometryInfo* geometry_ = nullptr;
     const TessellationInfo* tess_ = nullptr;
     const VertexStageInfo* vertex_ = nullptr;
+    const FragmentStageInfo* fragment_ = nullptr;
 
     Sirit::Module module_;
 
@@ -320,7 +389,18 @@ private:
     Sirit::Id scope_subgroup_ = {};
     Sirit::Id subgroup_lane_var_ = {};
     u32 user_data_binding_ = 65535;
-    u32 resource_binding_base_ = 0;
+    /// The user-data SGPRs the stage reads, packed into Shader::PushData::ud_regs in the same
+    /// order the old backend's PushUd does (a vertex stage counts down from the top). A register
+    /// outside the mask keeps the flattened record, so the module never reads a slot the binder
+    /// did not fill.
+    u32 user_data_mask_ = 0;
+    bool user_data_vertex_ = false;
+    /// Whether the binder can place a buffer below its guest base: when the device's storage
+    /// alignment is four bytes the descriptor is exact and the push-data offset would only make
+    /// every access chain dynamic.
+    bool buffer_offsets_ = true;
+    /// The bits of every u32 constant, for AddU32/MulU32 and a constant access-chain index.
+    std::unordered_map<u32, u32> const_words_;
     Sirit::Id user_data_var_ = {};
     Sirit::Id user_data_struct_ = {};
     Sirit::Id buffer_struct_ = {};
@@ -333,6 +413,8 @@ private:
     std::unordered_map<u32, Sirit::Id> spv_types_; ///< SPIR-V result id -> its type
     std::vector<Sirit::Id> block_labels_; ///< per IR block
     std::vector<Sirit::Id> cfg_labels_;   ///< per CFG block
+    std::vector<Sirit::Id> block_exit_labels_; ///< per IR block: its last EXEC guard merge
+    u32 current_block_ = Ir::NoBlock; ///< IR block being emitted (the state machine compares it)
     std::vector<u32> ir_of_cfg_;
     std::vector<u32> cfg_of_ir_;
 
@@ -359,6 +441,21 @@ private:
     std::vector<u8> split_emitted_;
     /// Per split header: the value its merge block supplies for each phi of the shared merge.
     std::unordered_map<u32, std::vector<Sirit::Id>> split_values_;
+
+    // State-machine fallback state. `spill_` marks values that need a Function variable:
+    // every phi and every value used outside its defining block (the switch removes the
+    // original predecessor relation the structured emitter relied on).
+    bool state_machine_ = false;
+    Sirit::Id sm_state_var_ = {};
+    Sirit::Id sm_header_ = {};
+    Sirit::Id sm_dispatch_ = {};
+    Sirit::Id sm_join_ = {};
+    Sirit::Id sm_done_ = {};
+    Sirit::Id sm_continue_ = {};
+    std::vector<Sirit::Id> sm_phi_vars_;   ///< per IR value (only phi results are set)
+    std::vector<Sirit::Id> sm_spill_vars_; ///< per IR value
+    std::vector<u8> sm_spill_;             ///< per IR value
+    std::vector<u32> sm_state_of_cfg_;     ///< per CFG block; 0 = leave the program
 
     struct DeferredPhi {
         u32 ir_block = 0;
@@ -393,6 +490,15 @@ private:
     std::unordered_map<u32, Sirit::Id> vertex_builtin_vars_;   ///< by spv::BuiltIn
     Sirit::Id push_data_var_ = {};
     std::unordered_map<u32, Sirit::Id> interp_inputs_;
+    /// The interpolation each fragment attribute is read with, resolved from the barycentric VGPR
+    /// of its (last) V_INTERP_P2 (the old translator's Info::fs_interpolation).
+    struct InterpQualifier {
+        InterpPrimary primary = InterpPrimary::Smooth;
+        InterpAux aux = InterpAux::None;
+    };
+    std::array<InterpQualifier, 32> interp_qualifiers_{};
+    std::array<u8, 32> interp_qualifier_set_{};
+    std::unordered_map<u32, Sirit::Id> fragment_builtin_vars_; ///< by spv::BuiltIn
     std::unordered_map<u32, Sirit::Id> geometry_inputs_; ///< geometry param location
     std::unordered_map<u32, Sirit::Id> tess_patch_vars_; ///< key: attribute | output << 8
     std::unordered_map<u32, Sirit::Id> tess_values_;     ///< folded LDS address expression

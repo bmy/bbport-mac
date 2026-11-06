@@ -70,12 +70,14 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  const Cfg::Dominators& dominators, const Cfg::Tree& tree,
                  const Plan::Plan& plan, Stage stage, const VertexExportMap* exports,
                  u32 subgroup_size, const ComputeInfo* compute, const GeometryInfo* geometry,
-                 const TessellationInfo* tess, u32 user_data_binding,
-                 const VertexStageInfo* vertex, u32 resource_binding_base)
+                 const TessellationInfo* tess, u32 user_data_binding, u32 user_data_mask,
+                 bool user_data_vertex, bool buffer_offsets, const VertexStageInfo* vertex,
+                 const FragmentStageInfo* fragment)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
       stage_{stage}, exports_{exports}, subgroup_size_{subgroup_size}, compute_{compute},
-      geometry_{geometry}, tess_{tess}, vertex_{vertex},
-      user_data_binding_{user_data_binding}, resource_binding_base_{resource_binding_base},
+      geometry_{geometry}, tess_{tess}, vertex_{vertex}, fragment_{fragment},
+      user_data_binding_{user_data_binding}, user_data_mask_{user_data_mask},
+      user_data_vertex_{user_data_vertex}, buffer_offsets_{buffer_offsets},
       module_{0x00010300u},
       ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
       cfg_of_ir_(program.blocks.size(), Cfg::NoBlock), loops_(cfg.blocks.size()),
@@ -142,8 +144,9 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         if (mem.size != 0 && mem.size != 4) {
             // BUFFER_LOAD_UBYTE/SBYTE/USHORT/SSHORT read one byte or halfword and extend it to
-            // a dword. Stores of a sub-dword element would need a partial write and stay out.
-            if (mem.kind == Ir::MemKind::BufferLoad && (mem.size == 1 || mem.size == 2)) {
+            // a dword; BUFFER_STORE_BYTE/SHORT write the same element through a narrowed view.
+            if ((mem.kind == Ir::MemKind::BufferLoad || mem.kind == Ir::MemKind::BufferStore) &&
+                (mem.size == 1 || mem.size == 2)) {
                 return true;
             }
             // DWORDX2/X3/X4 are still whole dwords: the emitter walks mem.words at +4 bytes.
@@ -524,10 +527,7 @@ bool Builder::CheckSupported() {
         // numbering. Refuse every other size instead of permuting the wrong lanes.
         return Fail("wave_size", std::to_string(subgroup_size_));
     }
-    if (tree_.fallback || tree_.state_machines != 0) {
-        return Fail("state_machine", tree_.fallback_reason);
-    }
-    if (program_.order_fallback) {
+    if (program_.order_fallback && !state_machine_) {
         return Fail("order_fallback", "structured tree did not cover the program");
     }
     if (program_.memory_unsupported != 0) {
@@ -549,7 +549,7 @@ bool Builder::CheckSupported() {
                 return Fail("indirect_branch", std::to_string(b));
             }
         }
-        if (block.succ.size() == 2 && !IsLoopHeader(b) &&
+        if (block.succ.size() == 2 && !state_machine_ && !IsLoopHeader(b) &&
             controls_[b].selection_merge == Cfg::NoBlock) {
             return Fail("branch_without_merge", std::to_string(b));
         }
@@ -632,19 +632,42 @@ bool Builder::EmitInst(const Ir::Block& block, const Ir::Inst& inst) {
 }
 
 bool Builder::EmitBlock(const Ir::Block& block) {
+    current_block_ = block.order;
     module_.AddLabel(block_labels_[block.order]);
-    EmitPhis(block);
+    if (state_machine_) {
+        EmitStateMachinePhis(block);
+    } else {
+        EmitPhis(block);
+    }
     for (const Ir::Inst& inst : block.insts) {
         if (!EmitInst(block, inst)) {
+            current_block_ = Ir::NoBlock;
             return false;
         }
     }
-    EmitTerminator(block);
+    if (state_machine_) {
+        EmitStateMachineTerminator(block);
+    } else {
+        EmitTerminator(block);
+    }
+    current_block_ = Ir::NoBlock;
     return !failed_;
 }
 
 bool Builder::Run(std::vector<u32>& out, Error* error) {
     module_.AddCapability(spv::Capability::Shader);
+    // A store-only storage image is declared format-less (the binder's view carries the guest
+    // T# format); writing through it needs this capability, as the old backend's storage images
+    // (ImageFormat::Unknown) did.
+    for (const auto& resource : plan_.resources) {
+        if (resource.kind == Plan::ResourceKind::Image &&
+            (resource.usage & Plan::UsageStore) != 0 &&
+            (resource.usage & (Plan::UsageAtomic | Plan::UsageSample | Plan::UsageGather |
+                               Plan::UsageLoad)) == 0) {
+            module_.AddCapability(spv::Capability::StorageImageWriteWithoutFormat);
+            break;
+        }
+    }
     module_.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
     if (stage_ == Stage::Fragment) {
         // The old backend's vertex prologue reads the draw parameters from the Vulkan builtins,
@@ -675,6 +698,15 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         }
         return false;
     }
+    // The V_INTERP_P2 qualifiers are part of the module (input decorations), so they are resolved
+    // from the program and the draw's SPI_PS_INPUT_ADDR before any code is emitted.
+    if (!CollectInterpQualifiers()) {
+        if (error != nullptr) {
+            error->reason = reason_;
+            error->detail = detail_;
+        }
+        return false;
+    }
     if (!DeclareResources()) {
         if (error != nullptr) {
             error->reason = reason_;
@@ -683,6 +715,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         return false;
     }
 
+    block_exit_labels_.assign(program_.blocks.size(), Sirit::Id{});
     for (u32 i = 0; i < program_.blocks.size(); ++i) {
         block_labels_[i] = module_.OpLabel();
         module_.Name(block_labels_[i], "block_" + std::to_string(i));
@@ -696,11 +729,34 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     entry_label_ = module_.OpLabel();
     module_.Name(entry_label_, "entry");
 
+    if (state_machine_) {
+        sm_state_of_cfg_.assign(cfg_.blocks.size(), 0);
+        for (u32 i = 0; i < program_.blocks.size(); ++i) {
+            const u32 cfg_block = program_.blocks[i].cfg_block;
+            if (cfg_block < sm_state_of_cfg_.size()) {
+                sm_state_of_cfg_[cfg_block] = i + 1;
+            }
+        }
+        sm_header_ = module_.OpLabel();
+        module_.Name(sm_header_, "sm_header");
+        sm_dispatch_ = module_.OpLabel();
+        module_.Name(sm_dispatch_, "sm_dispatch");
+        sm_join_ = module_.OpLabel();
+        module_.Name(sm_join_, "sm_join");
+        sm_done_ = module_.OpLabel();
+        module_.Name(sm_done_, "sm_done");
+        sm_continue_ = module_.OpLabel();
+        module_.Name(sm_continue_, "sm_continue");
+    }
+
     const Sirit::Id void_type = module_.TypeVoid();
     fn_type_ = module_.TypeFunction(void_type);
     main_fn_ = module_.OpFunction(void_type, spv::FunctionControlMask::MaskNone, fn_type_);
     module_.Name(main_fn_, "main");
     module_.AddLabel(entry_label_);
+    if (state_machine_) {
+        DeclareStateMachine();
+    }
     for (u32 id = 0; id < program_.values.size(); ++id) {
         if (program_.Value(id).kind == Ir::ValueKind::Entry) {
             MaterializeEntry(id);
@@ -715,24 +771,69 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     }
     if (program_.blocks.empty()) {
         module_.OpBranch(ExitLabel());
+    } else if (state_machine_) {
+        const u32 entry_ir = cfg_.entry < program_.block_of_cfg.size()
+                                 ? program_.block_of_cfg[cfg_.entry]
+                                 : Ir::NoBlock;
+        if (entry_ir != Ir::NoBlock) {
+            for (const Ir::Phi& phi : program_.blocks[entry_ir].phis) {
+                module_.OpStore(sm_phi_vars_[phi.result],
+                                As(EntryValueOfVar(phi.var, phi.type), TypeOf(phi.type)));
+            }
+        }
+        module_.OpStore(sm_state_var_, ConstU32(StateOf(cfg_.entry)));
+        module_.OpBranch(sm_header_);
+        module_.AddLabel(sm_header_);
+        module_.OpLoopMerge(exit_label_, sm_continue_, spv::LoopControlMask::MaskNone);
+        module_.OpBranch(sm_dispatch_);
+        module_.AddLabel(sm_dispatch_);
+        const Sirit::Id state = module_.OpLoad(T(Basic::U32), sm_state_var_);
+        module_.OpSelectionMerge(sm_join_, spv::SelectionControlMask::MaskNone);
+        std::vector<Sirit::Literal> literals;
+        std::vector<Sirit::Id> labels;
+        literals.reserve(program_.blocks.size());
+        labels.reserve(program_.blocks.size());
+        for (u32 i = 0; i < program_.blocks.size(); ++i) {
+            literals.emplace_back(u32(i + 1));
+            labels.push_back(block_labels_[i]);
+        }
+        module_.OpSwitch(state, sm_done_, literals, labels);
     } else {
         module_.OpBranch(block_labels_[0]);
     }
-    for (const Ir::Block& block : program_.blocks) {
-        EmitContinueBlocks(block.cfg_block);
-        EmitSplitMerges(block.cfg_block);
-        if (!EmitBlock(block)) {
-            if (error != nullptr) {
-                error->reason = reason_;
-                error->detail = detail_;
+    if (state_machine_) {
+        for (const Ir::Block& block : program_.blocks) {
+            if (!EmitBlock(block)) {
+                if (error != nullptr) {
+                    error->reason = reason_;
+                    error->detail = detail_;
+                }
+                return false;
             }
-            return false;
         }
+        module_.AddLabel(sm_done_);
+        module_.OpBranch(exit_label_);
+        module_.AddLabel(sm_join_);
+        module_.OpBranch(sm_continue_);
+        module_.AddLabel(sm_continue_);
+        module_.OpBranch(sm_header_);
+    } else {
+        for (const Ir::Block& block : program_.blocks) {
+            EmitContinueBlocks(block.cfg_block);
+            EmitSplitMerges(block.cfg_block);
+            if (!EmitBlock(block)) {
+                if (error != nullptr) {
+                    error->reason = reason_;
+                    error->detail = detail_;
+                }
+                return false;
+            }
+        }
+        EmitContinueBlocks(cfg_.exit);
+        EmitSplitMerges(cfg_.exit);
+        EmitContinueBlocks(Cfg::NoBlock);
+        EmitDeferredSplitMerges();
     }
-    EmitContinueBlocks(cfg_.exit);
-    EmitSplitMerges(cfg_.exit);
-    EmitContinueBlocks(Cfg::NoBlock);
-    EmitDeferredSplitMerges();
     module_.AddLabel(exit_label_);
     // Every path that leaves the program reaches the exit block, so the old frontend's vertex
     // epilogue belongs here: it rewrites the position the program stored (depth range, then the
@@ -869,9 +970,12 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               Stage stage, std::vector<u32>& out, Error* error,
               const VertexExportMap* exports, u32 subgroup_size, const ComputeInfo* compute,
               const GeometryInfo* geometry, const TessellationInfo* tess,
-              u32 user_data_binding, const VertexStageInfo* vertex, u32 resource_binding_base) {
+              u32 user_data_binding, const VertexStageInfo* vertex,
+              const FragmentStageInfo* fragment, u32 user_data_mask, bool user_data_vertex,
+              bool buffer_offsets) {
     Builder builder{program, cfg, dominators, tree, plan, stage, exports, subgroup_size,
-                    compute, geometry, tess, user_data_binding, vertex, resource_binding_base};
+                    compute, geometry, tess, user_data_binding, user_data_mask,
+                    user_data_vertex, buffer_offsets, vertex, fragment};
     return builder.Run(out, error);
 }
 

@@ -120,8 +120,9 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
         return;
     }
     if (name == "V_MADAK_F32") {
-        const u32 product = Emit(Op::FMul, Type::F32, false, {srcf32(0), srcf32(1)});
-        write(Emit(Op::FAdd, Type::F32, false, {product, srcf32(2)}));
+        // The old frontend maps V_MADAK_F32 to FPFma (vector_alu.cpp, the V_MADAK/V_FMA case):
+        // the module must round once, as that path does.
+        write(Emit(Op::FFma, Type::F32, false, {srcf32(0), srcf32(1), srcf32(2)}));
         return;
     }
     if (name == "V_MIN_F32" || name == "V_MAX_F32" || name == "V_MIN_LEGACY_F32" ||

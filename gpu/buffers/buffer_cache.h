@@ -240,6 +240,12 @@ public:
     }
     /// Whether the range is bound to the game's own memory (no uploads, tracking or readbacks).
     [[nodiscard]] bool IsInPlace(VAddr addr, u64 size) const;
+    /// Changes whenever the residency or layer mapping behind a bound range changes. A memo of
+    /// what ObtainBuffer returned for a read-only range stays valid while this and
+    /// BbMem::cpu_change_epoch hold (the same pair the layer's binding memo uses).
+    [[nodiscard]] u64 BindingGeneration() const noexcept {
+        return ResidencyGeneration() + layer_generation;
+    }
     /// bbport: [addr, addr + size) gets data through a path
     /// the GPU side hears of (file reads, the game's resource loaders, DMA): its blocks may then
     /// keep a VRAM copy (any thread).

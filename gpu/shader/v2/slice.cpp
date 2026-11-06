@@ -52,11 +52,11 @@ bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan, Spirv
             }
             break;
         case Ir::MemKind::Interp:
-            // V_INTERP_P1_F32 (0) and V_INTERP_P2_F32 (1) are the two halves of one
-            // interpolation; the emitter loads the whole input value for either (EmitInterp
-            // ignores the partial sum), so P1's value is already final and P2's is too.
-            // V_INTERP_MOV_F32 (2) reads a flat/default parameter register the module does not
-            // model, so it stays refused.
+            // V_INTERP_P1_F32 (0) and V_INTERP_P2_F32 (1) are the two halves of one host
+            // interpolation: EmitInterp returns the P1 destination unchanged (the old
+            // translator's P1 writes nothing when the host interpolates) and P2 reads the whole
+            // input value. V_INTERP_MOV_F32 (2) reads a per-vertex or flat parameter register
+            // the module does not model, so it stays refused.
             if (mem.interp_mode == 2) {
                 reason = "interp_mode";
                 return false;

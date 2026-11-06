@@ -22,7 +22,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "image registered twice");
     image.flags |= ImageFlagBits::Registered;
-    ++registry_generation;
+    NoteImagesChanged(image);
     const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
     total_used_memory += bytes;
     BbStats::live_image_bytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -37,7 +37,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered), "image not registered");
     image.flags &= ~ImageFlagBits::Registered;
-    ++registry_generation;
+    NoteImagesChanged(image);
     lru_cache.Free(image.lru_id);
     const u64 bytes = (u64(image.info.guest_size) + 1023) & ~u64(1023);
     total_used_memory -= bytes;

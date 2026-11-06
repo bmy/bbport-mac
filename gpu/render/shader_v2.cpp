@@ -3,6 +3,7 @@
 #include "render/shader_v2.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -37,14 +38,15 @@ namespace {
 
 constexpr u32 PrintEvery = 16;
 
-struct AllowList {
+struct HashList {
     bool all = false;
+    bool none = false; ///< an explicit "none": the list is empty by request
     std::vector<u64> hashes;
 };
 
-AllowList ParseAllowList() {
-    AllowList list;
-    const char* text = bb_env("BB_SHADER_V2_ALLOW");
+HashList ParseHashList(const char* name) {
+    HashList list;
+    const char* text = bb_env(name);
     if (text == nullptr) {
         return list;
     }
@@ -61,6 +63,8 @@ AllowList ParseAllowList() {
         }
         if (lower == "all") {
             list.all = true;
+        } else if (lower == "none") {
+            list.none = true;
         } else {
             if (lower.starts_with("0x")) {
                 lower.erase(0, 2);
@@ -84,9 +88,41 @@ AllowList ParseAllowList() {
     return list;
 }
 
-const AllowList& AllowedHashes() {
-    static const AllowList list = ParseAllowList();
+const HashList& AllowedHashes() {
+    static const HashList list = ParseHashList("BB_SHADER_V2_ALLOW");
     return list;
+}
+
+/// Bloodborne programs whose v2 modules corrupt the frame. The fragment programs of the
+/// 2026-11-04 bisection (1616-1794 draws of the Hunter's Dream) are fixed by the merged
+/// VM-export discard and EXEC-masked writeback: with every one of the scene's 48 fragment
+/// programs on v2 the frame matches the old path. The copy compute program (fefebf9f) needed
+/// BB_SHADER_V2_COMPUTE=1 to corrupt it; its paged bindings now refuse it per dispatch (the
+/// module cache key includes the paged state, v2_bind_compute.cpp), so nothing is denied here.
+/// An explicit BB_SHADER_V2_DENY list still lets one program be held back for a bisection.
+constexpr std::array<u64, 0> BuiltinDenyHashes = {};
+
+const HashList& DeniedHashes() {
+    static const HashList list = [] {
+        HashList parsed = ParseHashList("BB_SHADER_V2_DENY");
+        if (parsed.none) {
+            return HashList{};
+        }
+        if (bb_env("BB_SHADER_V2_DENY") != nullptr) {
+            // An explicit list replaces the built-in one: retesting a single program must not
+            // keep the other built-in hashes denied.
+            return parsed;
+        }
+        HashList builtin;
+        builtin.hashes.assign(BuiltinDenyHashes.begin(), BuiltinDenyHashes.end());
+        return builtin;
+    }();
+    return list;
+}
+
+bool Denied(u64 pgm_hash) {
+    const HashList& list = DeniedHashes();
+    return std::ranges::find(list.hashes, pgm_hash) != list.hashes.end();
 }
 
 struct Stats {
@@ -250,9 +286,10 @@ void Bootstrap() {
         std::atexit(PrintAtExit);
         // Proves from the log that BB_SHADER_V2 reached this process, and which programs the
         // translator may take (the exit summary is lost when a test run is killed).
-        const AllowList& list = AllowedHashes();
-        std::printf("V2 on: allowlist %s (%zu hashes)\n", list.all ? "all" : "list",
-                    list.hashes.size());
+        const HashList& allow = AllowedHashes();
+        const HashList& deny = DeniedHashes();
+        std::printf("V2 on: allowlist %s (%zu hashes), denylist %zu hashes\n",
+                    allow.all ? "all" : "list", allow.hashes.size(), deny.hashes.size());
         return true;
     }();
     (void)registered;
@@ -272,12 +309,11 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
         reason = "plan_shared";
         return false;
     }
-    // Off by default until the verify pass proves table descriptors bind: the binder reads the
-    // same guest words the old SRT walker copied into the flattened user data.
-    static const bool table_binder = bb_env_on("BB_SHADER_V2_TABLE") != 0;
-    // Off by default until the verify pass proves the read V# binds: the binder follows the old
-    // path's ring/ObtainBuffer choice, so this can be flipped on with data, not by default.
-    static const bool buffer_binder = bb_env_on("BB_SHADER_V2_BUFFER") != 0;
+    // Table descriptors bind like the other ones: the binder reads the same guest words the old
+    // SRT walker copied into the flattened user data (v2_bind_image.cpp).
+    // On by default: the heavy-scene frame is clean with the read V# binder, which follows the
+    // old path's ring/ObtainBuffer choice; BB_SHADER_V2_BUFFER=0 keeps buffers on the old path.
+    static const bool buffer_binder = !bb_env_off("BB_SHADER_V2_BUFFER");
     // The image-modifier binder and the table binder were verified apart: a sampled image
     // whose descriptor words come from a guest table reaches the modifier path only when both
     // slices are on, and that combination has no verify evidence yet (the title-screen pair
@@ -329,10 +365,6 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, std::string& reason) {
                 return false;
             }
             uses_table_word |= source.table;
-            if (source.table && !table_binder) {
-                reason = "plan_table";
-                return false;
-            }
             if (source.table && source.kind != GcnV2::Plan::RefKind::UserData) {
                 // A table dword is read through the pointer in the user data; an immediate
                 // table address has no guest range the binder can follow.
@@ -558,6 +590,105 @@ u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
     return hash;
 }
 
+bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
+                            const Shader::Profile& profile,
+                            GcnV2::Spirv::FragmentStageInfo& out, std::string& reason) {
+    if (info.hw_stage != Shader::HwStage::Fragment) {
+        reason = "fs_stage";
+        return false;
+    }
+    if (profile.needs_manual_interpolation) {
+        // The old fragment module interpolates from the per-vertex attributes by hand (the host
+        // has fragment-shader barycentrics but no AMD barycentrics); the v2 module asks the host
+        // for the AMD builtins, so the pair would read different values.
+        reason = "fs_manual_interp";
+        return false;
+    }
+    const auto& fs = runtime.hw.fs;
+    if (fs.addr_flags.pos_fixed_pt_ena) {
+        // The old prologue writes nothing for the fixed-point position slot either: a program
+        // that reads it reads an uninitialized VGPR. Keep such pairs on the old path rather than
+        // guess a value the old module does not compute.
+        reason = "fs_pos_fixed";
+        return false;
+    }
+    const auto& addr = fs.addr_flags;
+    out.persp_sample = addr.persp_sample_ena != 0;
+    out.persp_center = addr.persp_center_ena != 0;
+    out.persp_centroid = addr.persp_centroid_ena != 0;
+    out.persp_pull_model = addr.persp_pull_model_ena != 0;
+    out.linear_sample = addr.linear_sample_ena != 0;
+    out.linear_center = addr.linear_center_ena != 0;
+    out.linear_centroid = addr.linear_centroid_ena != 0;
+    out.line_stipple = addr.line_stipple_tex_ena != 0;
+    out.pos_x = addr.pos_x_float_ena != 0;
+    out.pos_y = addr.pos_y_float_ena != 0;
+    out.pos_z = addr.pos_z_float_ena != 0;
+    out.pos_w = addr.pos_w_float_ena != 0;
+    out.front_face = addr.front_face_ena != 0;
+    out.ancillary = addr.ancillary_ena != 0;
+    out.sample_coverage = addr.sample_coverage_ena != 0;
+    const auto& en = fs.en_flags;
+    out.en_pos_x = en.pos_x_float_ena != 0;
+    out.en_pos_y = en.pos_y_float_ena != 0;
+    out.en_pos_z = en.pos_z_float_ena != 0;
+    out.en_pos_w = en.pos_w_float_ena != 0;
+    out.en_front_face = en.front_face_ena != 0;
+    out.en_ancillary = en.ancillary_ena != 0;
+    out.en_sample_coverage = en.sample_coverage_ena != 0;
+    out.front_face_all_bits = fs.front_face_all_bits;
+    out.num_samples = fs.num_samples;
+    out.num_inputs = fs.num_inputs;
+    for (u32 i = 0; i < out.inputs.size(); ++i) {
+        const auto& input = fs.inputs[i];
+        // The location the old module declares the interpolant at is SPI_PS_INPUT_CNTL's
+        // OFFSET, not the slot number (backend/spirv/spirv_emit_context.cpp).
+        out.inputs[i].location = input.param_index;
+        out.inputs[i].default_value = input.default_value;
+        out.inputs[i].is_default = input.IsDefault();
+        out.inputs[i].is_flat = input.is_flat;
+    }
+    out.supports_amd = profile.supports_amd_shader_explicit_vertex_parameter;
+    reason.clear();
+    return true;
+}
+
+u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info) {
+    const auto combine = [](u64 hash, bool value) { return HashCombine(hash, u64(value)); };
+    u64 hash = 0;
+    hash = combine(hash, info.persp_sample);
+    hash = combine(hash, info.persp_center);
+    hash = combine(hash, info.persp_centroid);
+    hash = combine(hash, info.persp_pull_model);
+    hash = combine(hash, info.linear_sample);
+    hash = combine(hash, info.linear_center);
+    hash = combine(hash, info.linear_centroid);
+    hash = combine(hash, info.line_stipple);
+    hash = combine(hash, info.pos_x);
+    hash = combine(hash, info.pos_y);
+    hash = combine(hash, info.pos_z);
+    hash = combine(hash, info.pos_w);
+    hash = combine(hash, info.front_face);
+    hash = combine(hash, info.ancillary);
+    hash = combine(hash, info.sample_coverage);
+    hash = combine(hash, info.en_pos_x);
+    hash = combine(hash, info.en_pos_y);
+    hash = combine(hash, info.en_pos_z);
+    hash = combine(hash, info.en_pos_w);
+    hash = combine(hash, info.en_front_face);
+    hash = combine(hash, info.en_ancillary);
+    hash = combine(hash, info.en_sample_coverage);
+    hash = combine(hash, info.front_face_all_bits);
+    hash = combine(hash, info.supports_amd);
+    hash = HashCombine(hash, u64(info.num_samples) | (u64(info.num_inputs) << 32));
+    for (const auto& input : info.inputs) {
+        hash = HashCombine(hash, u64(input.location) | (u64(input.default_value) << 8) |
+                                     (u64(input.is_default) << 16) |
+                                     (u64(input.is_flat) << 17));
+    }
+    return hash;
+}
+
 void NoteRefusal(std::string reason) {
     Note(false, reason);
 }
@@ -586,6 +717,14 @@ bool Verify() {
     return verify && Enabled();
 }
 
+bool Verify2() {
+    static const bool verify2 = [] {
+        const char* value = bb_env("BB_SHADER_V2");
+        return value != nullptr && std::strcmp(value, "verify2") == 0;
+    }();
+    return verify2 && Enabled();
+}
+
 void ForceOldSelection(bool on) {
     force_old_selection = on;
 }
@@ -595,12 +734,32 @@ bool OldSelectionForced() {
 }
 
 bool Allowed(u64 pgm_hash) {
-    const AllowList& list = AllowedHashes();
-    return list.all || std::ranges::find(list.hashes, pgm_hash) != list.hashes.end();
+    const HashList& list = AllowedHashes();
+    return !Denied(pgm_hash) &&
+           (list.all || std::ranges::find(list.hashes, pgm_hash) != list.hashes.end());
+}
+
+bool ComputeEnabled() {
+    static const bool enabled = [] {
+        // =verify compares a direct dispatch's written buffers with the old compute pipeline, and
+        // =verify2 does the same into the real targets, so both need the compute modules on v2.
+        // Indirect and copy dispatches are recorded without that comparison. =on takes the
+        // explicit opt-in and leaves an ordinary dispatch unverified. The heavy-scene frame is
+        // clean with the remainder on the old path, so =on routes compute by default;
+        // BB_SHADER_V2_COMPUTE=0 keeps a dispatch on the old pipeline.
+        const char* value = bb_env("BB_SHADER_V2");
+        if (value == nullptr) {
+            return false;
+        }
+        return std::strcmp(value, "verify") == 0 || std::strcmp(value, "verify2") == 0 ||
+               (std::strcmp(value, "on") == 0 && !bb_env_off("BB_SHADER_V2_COMPUTE"));
+    }();
+    return enabled;
 }
 
 Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user_data_binding,
-                   const GcnV2::Spirv::VertexStageInfo* vertex_info) {
+                   const GcnV2::Spirv::VertexStageInfo* vertex_info,
+                   const GcnV2::Spirv::FragmentStageInfo* fragment_info, bool buffer_offsets) {
     Generated result;
     result.user_data_binding = user_data_binding;
     if (!Enabled() || !Allowed(info.pgm_hash)) {
@@ -619,7 +778,9 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     GcnV2::Translation translation =
         GcnV2::Translate(code, stage, vertex_info != nullptr ? &vertex_info->exports : nullptr, 0,
                          nullptr, user_data_binding, nullptr, nullptr,
-                         vertex ? vertex_info : nullptr, BindingBase);
+                         vertex ? vertex_info : nullptr,
+                         vertex ? nullptr : fragment_info, info.ud_mask.mask, vertex,
+                         buffer_offsets);
     if (!translation.ok) {
         result.reason = translation.reason;
         Note(false, result.reason);
@@ -631,23 +792,20 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     }
     for (const auto& mem : translation.ir.mem) {
         if (mem.kind == GcnV2::Ir::MemKind::Interp && mem.attr < 32) {
-            result.interp_inputs |= 1u << mem.attr;
+            result.interp.inputs |= 1u << mem.attr;
+            if (fragment_info != nullptr) {
+                result.interp.locations[mem.attr] = fragment_info->inputs[mem.attr].location;
+            }
         }
     }
     if (!BindablePlan(translation.plan, result.reason)) {
         Note(false, result.reason);
         return result;
     }
-    if (vertex && !translation.plan.resources.empty()) {
-        // A mixed pair keeps the old fragment stage's bindings at slots 0..: a v2 vertex stage
-        // with its own Plan slots would alias them, so the vertex stage binds resources only
-        // when the whole pair is v2 (not in this slice).
-        result.reason = "vs_resources";
-        Note(false, result.reason);
-        return result;
-    }
     // The descriptor layout of the module, exactly as the SPIR-V generator decorated it: one
-    // descriptor per Plan resource at binding = its stable slot.
+    // descriptor per Plan resource at its stage's binding range, plus the stage's own index
+    // into PushData::buf_offsets for a buffer bound below its base address. The vertex range
+    // sits above the old backend's, so a mixed pair's old stage cannot alias it.
     for (const auto& resource : translation.plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
         if (resource.kind == ResourceKind::Constant) {
@@ -655,7 +813,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             // at the SMRD offsets, so the binder needs the pointer's flat index and the extent
             // the traced accesses cover (offset of the first dword, then the loaded words).
             DescriptorBinding descriptor{};
-            descriptor.binding = BindingBase + resource.slot;
+            descriptor.binding = Shader::AbiV2::ResourceBinding(vertex, resource.slot);
+            descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(vertex, resource.slot);
             descriptor.kind = DescriptorKind::Constants;
             descriptor.dwords = u8(resource.dwords);
             descriptor.source[0] = resource.root;
@@ -668,7 +827,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
             continue; // refused by BindablePlan
         }
         DescriptorBinding descriptor{};
-        descriptor.binding = BindingBase + resource.slot;
+        descriptor.binding = Shader::AbiV2::ResourceBinding(vertex, resource.slot);
+        descriptor.offset_index = Shader::AbiV2::BufferOffsetIndex(vertex, resource.slot);
         descriptor.kind = resource.kind == ResourceKind::Buffer ? DescriptorKind::StorageBuffer
                           : resource.kind == ResourceKind::Image ? DescriptorKind::SampledImage
                                                                  : DescriptorKind::Sampler;
@@ -723,11 +883,49 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     return result;
 }
 
+namespace {
+
+/// The vertex-stage part of PairCompatible: what the v2 vertex module models of the draw's
+/// vertex state. The same check gates a VS/PS pair and a depth-only pair (a draw with no
+/// fragment program), so the two cannot drift apart.
+bool VertexStageCompatible(const Shader::RuntimeInfo& vs_runtime, std::string& reason) {
+    const auto& v = vs_runtime.hw.vs;
+    // The v2 vertex module emits the fetch inputs, the prologue's v0..v3, the old epilogue
+    // and the POS1..3 exports the draw's PA_CL_VS_OUT_CNTL maps (point size, layer, viewport
+    // index, clip/cull distances). The GCN-only edge/kill/cut flags have no Vulkan output; a
+    // draw that actually exported one does not run through the old path either, so dropping
+    // them is not observed. Only what v2 still does not model keeps the pair old.
+    if (v.user_clip_plane_mask != 0) {
+        reason = "vs_clip_planes";
+        return false;
+    }
+    // Draws whose output map exports clip distances on a host without them never reach this
+    // gate with a v2 vertex module: BuildVertexStageInfo refuses to build one (the module
+    // would write the built-in the old path lowers to fragment inputs).
+    if (v.motion_vectors) {
+        reason = "vs_motion";
+        return false;
+    }
+    reason.clear();
+    return true;
+}
+
+} // namespace
+
+bool PairCompatibleVertex(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
+                          std::string& reason) {
+    if (vs.hw_stage != Shader::HwStage::Vertex) {
+        reason = "stage";
+        return false;
+    }
+    return VertexStageCompatible(vs_runtime, reason);
+}
+
 bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtime,
                     const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime,
                     std::span<const Shader::PsColorBuffer> fs_key_colors,
-                    const Shader::Profile& profile, u32 v2_stages, u32 v2_fs_inputs,
-                    std::string& reason) {
+                    const Shader::Profile& profile, u32 v2_stages,
+                    const FragmentInterface& v2_fs_iface, std::string& reason) {
     if (vs.hw_stage != Shader::HwStage::Vertex || fs.hw_stage != Shader::HwStage::Fragment) {
         reason = "stage";
         return false;
@@ -741,28 +939,29 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason = "no_v2_stage";
         return false;
     }
-    const auto& v = vs_runtime.hw.vs;
-    if (v2_vs) {
-        // The v2 vertex module emits the fetch inputs, the prologue's v0..v3, the old epilogue
-        // and the POS1..3 exports the draw's PA_CL_VS_OUT_CNTL maps (point size, layer, viewport
-        // index, clip/cull distances). The GCN-only edge/kill/cut flags have no Vulkan output; a
-        // draw that actually exported one does not run through the old path either, so dropping
-        // them is not observed. Only what v2 still does not model keeps the pair old.
-        if (v.user_clip_plane_mask != 0) {
-            reason = "vs_clip_planes";
-            return false;
-        }
-        // Draws whose output map exports clip distances on a host without them never reach this
-        // gate with a v2 vertex module: BuildVertexStageInfo refuses to build one (the module
-        // would write the built-in the old path lowers to fragment inputs).
-        if (v.motion_vectors) {
-            reason = "vs_motion";
-            return false;
-        }
+    if (v2_vs && !VertexStageCompatible(vs_runtime, reason)) {
+        return false;
     }
     if (!v2_fs) {
         reason.clear();
         return true;
+    }
+    // Pairs the verify pass still shows above max |d| 1 stay on the old module by name until each
+    // is understood: 24042a9b/babda34d and 44072322/cfa96da9 diverge by one code (an arithmetic
+    // difference the gates2 pass left to its own task), and 8cbc58fa/2eacb983 is enabled by the
+    // fragment input layout but grows to 12-20 % of the float history target (max 1.11) although
+    // its input binding matches the old module (Location 1, smooth, vec4). This is a targeted
+    // refusal of the observed pairs, not a gate on the interpolation layout.
+    static constexpr std::array<std::array<u64, 2>, 3> verify_diff_pairs{{
+        {0x24042a9bu, 0xbabda34du},
+        {0x44072322u, 0xcfa96da9u},
+        {0x8cbc58fau, 0x2eacb983u},
+    }};
+    for (const auto& pair : verify_diff_pairs) {
+        if (vs.pgm_hash == pair[0] && fs.pgm_hash == pair[1]) {
+            reason = "pair_verify_diff";
+            return false;
+        }
     }
     const auto& f = fs_runtime.hw.fs;
     if (f.motion_vectors) {
@@ -777,19 +976,12 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason = "fs_dual_source";
         return false;
     }
-    // Fragment entry VGPRs are OpUndef in a v2 module: the old prologue is what writes the
-    // SPI_PS_INPUT_ADDR allocations (FragCoord, front face, ancillary, sample coverage,
-    // barycentrics) into V0... Any allocation shifts that layout, so a pair with one would read
-    // a different value from the v2 module than from the old one (VINTRP reads are fine: they
-    // go through InterpInputVar and are checked below). Perspective-at-center interpolation is
-    // the module's own input form and stays; the other modes need decorations it does not emit.
-    const auto& addr = f.addr_flags;
-    if (addr.persp_sample_ena || addr.persp_centroid_ena || addr.persp_pull_model_ena ||
-        addr.linear_sample_ena || addr.linear_center_ena || addr.linear_centroid_ena ||
-        addr.line_stipple_tex_ena || addr.pos_x_float_ena || addr.pos_y_float_ena ||
-        addr.pos_z_float_ena || addr.pos_w_float_ena || addr.front_face_ena ||
-        addr.ancillary_ena || addr.sample_coverage_ena || addr.pos_fixed_pt_ena) {
-        reason = "fs_vgpr_inputs";
+    // The v2 module reproduces the old prologue's SPI_PS_INPUT_ADDR allocations in its entry
+    // VGPRs (pos_xyz = FragCoord, pos_w = 1/w, front face, ancillary, sample coverage) and the
+    // barycentrics the program's V_INTERP_P2 reads. The fixed-point position slot is the one
+    // allocation the old prologue does not write either; such a pair keeps the old module.
+    if (f.addr_flags.pos_fixed_pt_ena) {
+        reason = "fs_pos_fixed";
         return false;
     }
     if ((f.mrtz_mask & 0xE) != 0) {
@@ -800,12 +992,12 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
         reason = "fs_depth_format";
         return false;
     }
-    // The module reads its VINTRP attributes (location = attr); the old module binds each one
-    // at the draw's SPI offset. The two differ for some pairs (the old module then reads another
-    // vertex output), and a preloaded program's Info stores only its persistent prefix, so its
+    // The module reads its VINTRP attributes at the location of the SPI_PS_INPUT_CNTL slot
+    // (the old backend's OFFSET); a module built for another slot layout does not name the same
+    // vertex output. A preloaded program's Info stores only its persistent prefix, so its
     // `loads` mask is empty: the module's own input list is what has to be checked here.
     for (u32 i = 0; i < 32; ++i) {
-        if ((v2_fs_inputs & (1u << i)) == 0) {
+        if ((v2_fs_iface.inputs & (1u << i)) == 0) {
             continue;
         }
         if (i >= f.num_inputs) {
@@ -813,15 +1005,7 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
             return false;
         }
         const auto& input = f.inputs[i];
-        if (input.IsDefault()) {
-            reason = "fs_input_default";
-            return false;
-        }
-        if (input.is_flat) {
-            reason = "fs_input_flat";
-            return false;
-        }
-        if (input.param_index != i) {
+        if (v2_fs_iface.locations[i] != input.param_index) {
             reason = "fs_input_location";
             return false;
         }

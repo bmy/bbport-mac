@@ -23,6 +23,7 @@
 #include <tsl/robin_map.h>
 
 #include "bbport_toggles.h"
+#include "textures/range_generations.h"
 #include "common/lru_cache.h"
 #include "common/slot_vector.h"
 #include "shader/resource.h"
@@ -145,6 +146,11 @@ public:
     /// Changes whenever an image is registered or unregistered.
     [[nodiscard]] u64 RegistryGeneration() const noexcept {
         return registry_generation.load(std::memory_order_acquire);
+    }
+    /// Changes whenever an image over [address, address + size) is (un)registered or its views
+    /// change (RangeGenerations): the validity of a memoized lookup of a T# there.
+    [[nodiscard]] u64 RangeGeneration(VAddr address, u64 size) const noexcept {
+        return range_generations.Of(address, size);
     }
     /// A memoized lookup found the image: its access tick (FindImage's), the LRU touch comes
     /// with UpdateImage.
@@ -358,6 +364,15 @@ private:
     ImageRegistry registry;
     std::mutex mutex;
     std::atomic<u64> registry_generation{0};
+    RangeGenerations range_generations;
+    /// The images over this one's memory changed: the registry-wide counter always moves, the
+    /// range generations only when the v2 binder (their only reader) is selected.
+    void NoteImagesChanged(const Image& image) {
+        ++registry_generation;
+        if (RangeGenerations::V2Active()) {
+            range_generations.Bump(image.info.guest_address, image.info.guest_size);
+        }
+    }
     const bool readback_linear_images;
 
     /// FindImage results while the registry is unchanged (under `mutex`).

@@ -119,7 +119,8 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                         continue;
                     }
                     const u32 table_binding =
-                        ShaderV2::ConstantTableBindingBase + descriptor.source[i];
+                        Shader::AbiV2::ConstantTableBinding(
+                            stage->sw_stage == Shader::SwStage::Vertex, descriptor.source[i]);
                     const auto it = std::find_if(v2_tables.begin(), v2_tables.end(),
                                                  [table_binding](const auto& entry) {
                                                      return entry.first == table_binding;

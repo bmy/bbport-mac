@@ -227,6 +227,66 @@ struct VertexExportMap {
 [[nodiscard]] VertexExportMap
 VertexExportMapFromControl(const Gcn::VsOutputControl& control) noexcept;
 
+/// The values a V_INTERP_P2 produces for an SPI_PS_INPUT_CNTL slot the vertex shader does not
+/// write (the old translator's DefaultValues, vector_interpolation.cpp).
+inline constexpr std::array<std::array<float, 4>, 4> FragmentDefaultInputValues = {
+    std::array{0.0f, 0.0f, 0.0f, 0.0f},
+    std::array{0.0f, 0.0f, 0.0f, 1.0f},
+    std::array{1.0f, 1.0f, 1.0f, 0.0f},
+    std::array{1.0f, 1.0f, 1.0f, 1.0f},
+};
+
+/// One SPI_PS_INPUT_CNTL slot as the v2 fragment module needs it: the location the old module
+/// binds the interpolant at (SPI_PS_INPUT_CNTL_n.OFFSET) and the two flags that change what the
+/// old module reads instead of an interpolated value.
+struct FragmentInput {
+    u32 location = 0;     ///< SPI_PS_INPUT_CNTL_n.OFFSET (the old module's input location)
+    u8 default_value = 0; ///< DEFAULT_VALUE: the constant an IsDefault slot returns
+    bool is_default = false; ///< USE_DEFAULT without FLAT_SHADE: P2 writes a constant
+    bool is_flat = false;    ///< FLAT_SHADE: V_INTERP_MOV (refused by Slice as interp_mode)
+
+    bool operator==(const FragmentInput&) const noexcept = default;
+};
+
+/// The fragment program's draw state: the SPI_PS_INPUT_ADDR allocations the old frontend's
+/// prologue writes into the first VGPRs, the SPI_PS_INPUT_ENA values that fill an allocated slot
+/// with zero instead of the builtin, and the SPI_PS_INPUT_CNTL locations/defaults the VINTRP
+/// inputs are read from. All of it is module content, so a module cache key must include every
+/// field. `supports_amd` selects the barycentric builtins: the old prologue only writes them on
+/// hosts with SPV_AMD_shader_explicit_vertex_parameter, and a pair on another host keeps the old
+/// module (ShaderV2::PairCompatible).
+struct FragmentStageInfo {
+    bool persp_sample = false;   ///< SPI_PS_INPUT_ADDR allocations, in prologue order
+    bool persp_center = false;
+    bool persp_centroid = false;
+    bool persp_pull_model = false;
+    bool linear_sample = false;
+    bool linear_center = false;
+    bool linear_centroid = false;
+    bool line_stipple = false;   ///< occupies a VGPR; the old prologue writes nothing there
+    bool pos_x = false;
+    bool pos_y = false;
+    bool pos_z = false;
+    bool pos_w = false;
+    bool front_face = false;
+    bool ancillary = false;
+    bool sample_coverage = false;
+    bool en_pos_x = false; ///< SPI_PS_INPUT_ENA: the allocated slot is not zero
+    bool en_pos_y = false;
+    bool en_pos_z = false;
+    bool en_pos_w = false;
+    bool en_front_face = false;
+    bool en_ancillary = false;
+    bool en_sample_coverage = false;
+    bool front_face_all_bits = false; ///< SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS
+    u32 num_samples = 1;              ///< only the coverage value, clamped to 1..16
+    u32 num_inputs = 0;               ///< SPI_PS_IN_CONTROL.NUM_INTERP
+    std::array<FragmentInput, 32> inputs{};
+    bool supports_amd = false; ///< SPV_AMD_shader_explicit_vertex_parameter for the barycentrics
+
+    bool operator==(const FragmentStageInfo&) const noexcept = default;
+};
+
 /// One fetch-shader attribute the vertex program reads as a Vulkan vertex input. The module
 /// declares a vec4 input of the V# number format's class at `location` (the fetch attribute's
 /// semantic: the old pipeline's vertex input state binds the same locations) and reproduces the
@@ -323,6 +383,12 @@ struct VertexStageInfo {
 /// arrayed input patch, a per-patch read must fold to a constant attribute. EXP writes
 /// gl_Position and the parameter locations as in a vertex program.
 ///
+/// Stage::Fragment builds the fragment module of a VS+PS pair: the entry VGPRs its prologue
+/// writes are produced from the draw state in `fragment` (SPI_PS_INPUT_ADDR/ENA and the
+/// SPI_PS_INPUT_CNTL locations), and VINTRP reads the input at the location the old module binds
+/// with the interpolation qualifier its source VGPR selects. Without `fragment` the fragment
+/// program is refused (`fragment_state`) instead of built with a guessed interface.
+///
 /// Stage::Hull builds the control-point pass of an LS+HS+DS pipeline. V0 is gl_PrimitiveID,
 /// V1 the packed patch id (0) and invocation id (gl_InvocationID << 8; zero for a passthrough
 /// shader), and the LDS accesses are classified by the region-base constants they reach: input
@@ -346,6 +412,8 @@ struct VertexStageInfo {
                             const TessellationInfo* tess = nullptr,
                             u32 user_data_binding = 65535,
                             const VertexStageInfo* vertex = nullptr,
-                            u32 resource_binding_base = 0);
+                            const FragmentStageInfo* fragment = nullptr,
+                            u32 user_data_mask = 0, bool user_data_vertex = false,
+                            bool buffer_offsets = true);
 
 } // namespace GcnV2::Spirv

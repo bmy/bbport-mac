@@ -127,6 +127,16 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const Sirit::Id scope = ConstU32(u32(spv::Scope::Device));
     const Sirit::Id semantics = ConstU32(0);
     const auto value = [&](u32 arg) { return AsU32(Value(inst.args[mem.data_arg + arg])); };
+    // A lane outside the wave's EXEC must not touch the buffer: its payload is the old
+    // (undefined) register value, and an unguarded atomic adds that garbage to the counter.
+    const std::vector<u32> results = MemResults(inst.imm);
+    const bool has_result = !results.empty() && results[0] != Ir::NoValue;
+    Sirit::Id merge{};
+    Sirit::Id body{};
+    Sirit::Id from{};
+    if (!BeginExecGuard(inst, mem, merge, &body, &from)) {
+        return false;
+    }
     Sirit::Id old{};
     switch (op) {
     case AtomicOp::Swap:
@@ -172,9 +182,10 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         old = module_.OpAtomicIDecrement(T(Basic::U32), pointer, scope, semantics);
         break;
     }
-    const std::vector<u32> results = MemResults(inst.imm);
-    if (!results.empty() && results[0] != Ir::NoValue) {
-        SetValue(results[0], old, T(Basic::U32));
+    if (has_result) {
+        SetValue(results[0], EndExecGuardValue(merge, body, from, old), T(Basic::U32));
+    } else {
+        EndExecGuard(merge);
     }
     return true;
 }
@@ -207,6 +218,16 @@ bool Builder::EmitSharedAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const Sirit::Id scope = ConstU32(u32(spv::Scope::Workgroup));
     const Sirit::Id semantics = ConstU32(0);
     const auto value = [&](u32 arg) { return AsU32(Value(inst.args[mem.data_arg + arg])); };
+    // A lane outside EXEC must not update LDS: the v2 register writeback leaves its payload at
+    // the old (possibly undefined) value, which an unguarded atomic would write into the array.
+    const std::vector<u32> results = MemResults(inst.imm);
+    const bool has_result = !results.empty() && results[0] != Ir::NoValue;
+    Sirit::Id merge{};
+    Sirit::Id body{};
+    Sirit::Id from{};
+    if (!BeginExecGuard(inst, mem, merge, &body, &from)) {
+        return false;
+    }
     Sirit::Id old{};
     switch (op) {
     case AtomicOp::Swap:
@@ -253,9 +274,10 @@ bool Builder::EmitSharedAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         old = module_.OpAtomicIDecrement(T(Basic::U32), pointer, scope, semantics);
         break;
     }
-    const std::vector<u32> results = MemResults(inst.imm);
-    if (!results.empty() && results[0] != Ir::NoValue) {
-        SetValue(results[0], old, T(Basic::U32));
+    if (has_result) {
+        SetValue(results[0], EndExecGuardValue(merge, body, from, old), T(Basic::U32));
+    } else {
+        EndExecGuard(merge);
     }
     return true;
 }

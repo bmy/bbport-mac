@@ -12,7 +12,7 @@
 // compared on the CPU after Scheduler::Finish.
 //
 // bine keeps the collected bindings in DrawBindingContext objects; here they live in Rasterizer
-// members (set_writes, image_infos, buffer_infos, push_data, vertex_binds, index_bind), and each
+// members (draw_bindings.set_writes, draw_bindings.image_infos, draw_bindings.buffer_infos, draw_bindings.push_data, draw_bindings.vertex_binds, draw_bindings.index_bind), and each
 // scratch BindResources overwrites them. The real draw's are saved before the passes and restored
 // after them; its vertex and index binds (recorded before this point, in the command buffer the
 // finish retires) are recorded again into the new one.
@@ -47,7 +47,7 @@ void Rasterizer::VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderStat
         skip(skipped_shape, "draws to more than one colour attachment are left to the real pass");
         return;
     }
-    if (attachment_feedback_loop) {
+    if (draw_bindings.attachment_feedback_loop) {
         skip(skipped_feedback, "a feedback loop (the target sampled by the draw) is not verified");
         return;
     }
@@ -55,10 +55,10 @@ void Rasterizer::VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderStat
         skip(skipped_shape, "multi-sample or layered targets are not verified");
         return;
     }
-    if (!cb_descs[0].first) {
+    if (!draw_bindings.cb_descs[0].first) {
         return;
     }
-    const auto& view = texture_cache.FindRenderTarget(cb_descs[0].first, cb_descs[0].second);
+    const auto& view = texture_cache.FindRenderTarget(draw_bindings.cb_descs[0].first, draw_bindings.cb_descs[0].second);
     if (view.image_view.get() != state.color_attachments[0].image_view) {
         skip(skipped_shape, "redirected (upscaler) targets are not verified");
         return;
@@ -101,15 +101,15 @@ void Rasterizer::VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderStat
 
     // The real draw's bindings. BindResources fills the members for each scratch pass, so all
     // of them are saved here and put back before the real draw records its own state again.
-    const Pipeline::DescriptorWrites saved_writes = set_writes;
-    const Shader::PushData saved_push_data = push_data;
-    const decltype(image_infos) saved_image_infos = image_infos;
-    const decltype(buffer_infos) saved_buffer_infos = buffer_infos;
-    // set_writes of the real draw may point into this vector (v2 table bindings), and
+    const Pipeline::DescriptorWrites saved_writes = draw_bindings.set_writes;
+    const Shader::PushData saved_push_data = draw_bindings.push_data;
+    const decltype(draw_bindings.image_infos) saved_image_infos = draw_bindings.image_infos;
+    const decltype(draw_bindings.buffer_infos) saved_buffer_infos = draw_bindings.buffer_infos;
+    // draw_bindings.set_writes of the real draw may point into this vector (v2 table bindings), and
     // BindResources clears it: the pointers must see the real draw's entries after restore.
-    const decltype(constant_table_infos) saved_constant_table_infos = constant_table_infos;
-    const VertexBinds saved_vertex_binds = vertex_binds;
-    const IndexBind saved_index_bind = index_bind;
+    const decltype(draw_bindings.constant_table_infos) saved_constant_table_infos = draw_bindings.constant_table_infos;
+    const DrawBindingContext::VertexBinds saved_vertex_binds = draw_bindings.vertex_binds;
+    const DrawBindingContext::IndexBind saved_index_bind = draw_bindings.index_bind;
     // The scratch passes' barrier tracking ends with the passes: the scratch work is finished
     // before the real draw runs, and the real draw's entries (same resources) stay.
     //
@@ -117,31 +117,31 @@ void Rasterizer::VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderStat
     // Rasterizer members, and the real draw's entries (recorded before this point) plus two
     // scratch passes exceed the containers' capacity (NUM_BUFFERS). Each pass therefore starts
     // from an emptied set and pays the number of its own bindings only.
-    const decltype(bound_images) saved_bound_images = bound_images;
-    const decltype(bound_buffers) saved_bound_buffers = bound_buffers;
+    const decltype(draw_bindings.bound_images) saved_bound_images = draw_bindings.bound_images;
+    const decltype(draw_bindings.bound_buffers) saved_bound_buffers = draw_bindings.bound_buffers;
     // An image a scratch pass bound and the real draw did not keeps `binding.is_bound`
     // (ResetBindings only clears the ids still listed); clear those before dropping the list, or
     // the next draw into it takes the feedback-loop path. The real draw's own ids stay.
     const auto drop_scratch_bindings = [&] {
-        for (const auto id : bound_images) {
+        for (const auto id : draw_bindings.bound_images) {
             if (std::ranges::find(saved_bound_images, id) == saved_bound_images.end()) {
                 texture_cache.GetImage(id).binding = {};
             }
         }
-        bound_images.clear();
-        bound_buffers.clear();
+        draw_bindings.bound_images.clear();
+        draw_bindings.bound_buffers.clear();
     };
     const auto restore = [&] {
-        set_writes = saved_writes;
-        push_data = saved_push_data;
-        image_infos = saved_image_infos;
-        buffer_infos = saved_buffer_infos;
-        constant_table_infos = saved_constant_table_infos;
-        vertex_binds = saved_vertex_binds;
-        index_bind = saved_index_bind;
+        draw_bindings.set_writes = saved_writes;
+        draw_bindings.push_data = saved_push_data;
+        draw_bindings.image_infos = saved_image_infos;
+        draw_bindings.buffer_infos = saved_buffer_infos;
+        draw_bindings.constant_table_infos = saved_constant_table_infos;
+        draw_bindings.vertex_binds = saved_vertex_binds;
+        draw_bindings.index_bind = saved_index_bind;
         drop_scratch_bindings();
-        bound_images = saved_bound_images;
-        bound_buffers = saved_bound_buffers;
+        draw_bindings.bound_images = saved_bound_images;
+        draw_bindings.bound_buffers = saved_bound_buffers;
     };
 
     // Recorded into the closures by value: the recording may run on another thread later.
@@ -182,8 +182,8 @@ void Rasterizer::VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderStat
         const GraphicsPipeline* pipe = pipes[slot];
         // The same inputs the real draw resolved; BindResources does not resolve them again
         // (draw_inputs.pending is false by now), it only needs the saved binds to record.
-        vertex_binds = saved_vertex_binds;
-        index_bind = saved_index_bind;
+        draw_bindings.vertex_binds = saved_vertex_binds;
+        draw_bindings.index_bind = saved_index_bind;
         if (!BindResources(pipe)) {
             prepared = false;
             break;
@@ -228,8 +228,8 @@ void Rasterizer::VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderStat
         if (is_indexed) {
             EmitIndexBuffer();
         }
-        pipe->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
-                            {buffer_infos.data(), buffer_infos.size()});
+        pipe->BindResources(draw_bindings.set_writes, draw_bindings.push_data, {draw_bindings.image_infos.data(), draw_bindings.image_infos.size()},
+                            {draw_bindings.buffer_infos.data(), draw_bindings.buffer_infos.size()});
         scheduler.Record([pipe, draw_command](vk::CommandBuffer cmdbuf) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipe->Handle());
             draw_command(cmdbuf);

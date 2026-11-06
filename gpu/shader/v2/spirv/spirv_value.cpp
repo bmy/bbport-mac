@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstring>
 
+#include "shader/resource.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -148,11 +149,64 @@ Sirit::Id Builder::ConstInt(Sirit::Id type, u64 bits) {
     }
     constants_.emplace(key, id);
     spv_types_[id.value] = type;
+    if (type.value == T(Basic::U32).value) {
+        const_words_.emplace(id.value, u32(bits));
+    }
     return id;
 }
 
 Sirit::Id Builder::ConstU32(u32 value) {
     return ConstInt(T(Basic::U32), value);
+}
+
+bool Builder::WordConstant(Sirit::Id value, u32& bits) const {
+    const auto it = const_words_.find(value.value);
+    if (it == const_words_.end()) {
+        return false;
+    }
+    bits = it->second;
+    return true;
+}
+
+Sirit::Id Builder::AddU32(Sirit::Id left, Sirit::Id right) {
+    u32 a = 0;
+    u32 b = 0;
+    if (WordConstant(left, a) && WordConstant(right, b)) {
+        return ConstU32(a + b);
+    }
+    return module_.OpIAdd(T(Basic::U32), left, right);
+}
+
+Sirit::Id Builder::MulU32(Sirit::Id left, Sirit::Id right) {
+    u32 a = 0;
+    u32 b = 0;
+    if (WordConstant(left, a) && WordConstant(right, b)) {
+        return ConstU32(a * b);
+    }
+    return module_.OpIMul(T(Basic::U32), left, right);
+}
+
+bool Builder::UserDataSlot(u32 index, u32& slot) const {
+    if (index >= ::Shader::NUM_USER_DATA_REGS || (user_data_mask_ & (1u << index)) == 0) {
+        return false;
+    }
+    const u32 rank = std::popcount(user_data_mask_ & ((1u << index) - 1u));
+    slot = user_data_vertex_ ? ::Shader::NUM_USER_DATA_REGS - 1u - rank : rank;
+    return true;
+}
+
+Sirit::Id Builder::UserDataWord(u32 index) {
+    u32 slot = 0;
+    if (UserDataSlot(index, slot)) {
+        const Sirit::Id pointer = module_.OpAccessChain(
+            Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), PushData(), ConstU32(4u),
+            ConstU32(slot));
+        return module_.OpLoad(T(Basic::U32), pointer);
+    }
+    const Sirit::Id pointer = module_.OpAccessChain(
+        Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), UserDataVar(), ConstU32(0),
+        ConstU32(index));
+    return module_.OpLoad(T(Basic::U32), pointer);
 }
 
 Sirit::Id Builder::ConstU64(u64 value) {
@@ -304,6 +358,13 @@ Sirit::Id Builder::Value(u32 id) {
         return Undef(T(Basic::U32));
     }
     if (value_ready_[id] != 0) {
+        if (state_machine_ && id < sm_spill_.size() && sm_spill_[id] != 0 &&
+            current_block_ != Ir::NoBlock && program_.Value(id).block != current_block_) {
+            // The state machine's switch is the only predecessor of a case block, so a value
+            // defined in another block is not dominated by its definition in the emitted CFG.
+            const Sirit::Id type = TypeOf(program_.Value(id).type);
+            return NoteType(module_.OpLoad(type, sm_spill_vars_[id]), type);
+        }
         return values_[id];
     }
     if (program_.Value(id).kind == Ir::ValueKind::Entry) {
@@ -337,6 +398,16 @@ void Builder::SetValue(u32 id, Sirit::Id spv, Sirit::Id type) {
     value_ready_[id] = 1;
     if (spv.value != 0 && type.value != 0) {
         spv_types_[spv.value] = type;
+    }
+    if (state_machine_ && id < sm_spill_.size() && sm_spill_[id] != 0 &&
+        current_block_ != Ir::NoBlock) {
+        const Ir::ValueInfo& info = program_.Value(id);
+        // Phis are stored by the predecessor's terminator; every other spilled value is
+        // written where the IR defines it, including values materialized by an instruction
+        // without being the machine instruction's own result (SCC/EXEC of a VOPC, for one).
+        if (info.kind == Ir::ValueKind::Inst && info.block == current_block_) {
+            module_.OpStore(sm_spill_vars_[id], spv);
+        }
     }
 }
 
@@ -405,10 +476,7 @@ void Builder::MaterializeEntry(u32 id) {
             SetValue(id, Undef(type), type);
             return;
         }
-        const Sirit::Id pointer_type = Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32));
-        const Sirit::Id pointer = module_.OpAccessChain(pointer_type, UserDataVar(), ConstU32(0),
-                                                        ConstU32(var.index));
-        SetValue(id, module_.OpLoad(T(Basic::U32), pointer), type);
+        SetValue(id, UserDataWord(var.index), type);
         return;
     }
     case Ir::VarKind::Vgpr: {
@@ -475,6 +543,12 @@ void Builder::MaterializeEntry(u32 id) {
                 break;
             }
             SetValue(id, value, type);
+            return;
+        }
+        if (stage_ == Stage::Fragment) {
+            // The old frontend's fragment prologue writes the SPI_PS_INPUT_ADDR allocations into
+            // the first VGPRs (translate.cpp, EmitPrologue); VGPRs it leaves alone stay undef.
+            SetValue(id, FragmentInputValue(var.index), type);
             return;
         }
         if (!IsVertexClass(stage_)) {

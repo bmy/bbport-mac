@@ -22,4 +22,10 @@ namespace Vulkan::V2BindTables {
 [[nodiscard]] bool Resolve(const ShaderV2::DescriptorBinding& binding, std::span<const u32> flat,
                            std::array<u32, 8>& dwords);
 
+/// Copies a guest table range into `out` (bytes/4 words) at bind time, supplying zero for a word
+/// whose address is not mapped. The old path's SRT walker copies the same values into the flat
+/// buffer at draw time; binding the live range instead would let the GPU read words the game
+/// rewrites for later draws.
+void Snapshot(VAddr address, u32 bytes, std::span<u32> out);
+
 } // namespace Vulkan::V2BindTables

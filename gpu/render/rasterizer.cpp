@@ -384,8 +384,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         DumpTracedInputs();
         DumpPassImages('p');
         upscaler->OnDisplayPassStart(regs.color_buffers[0].Address());
-        vbao->OnDisplayPass(cb_descs[0].first);
-        camera_motion->OnDisplayPass(cb_descs[0].first);
+        vbao->OnDisplayPass(draw_bindings.cb_descs[0].first);
+        camera_motion->OnDisplayPass(draw_bindings.cb_descs[0].first);
         if (upscaler->OnFrameStart()) {
             object_motion->InvalidateHistory();
             camera_motion->InvalidateHistory();
@@ -420,7 +420,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     // bbport: the key guide icons for the device in use (a change: uploaded before this draw).
     prompts->Update();
-    bind_prepared = used_prepared;
+    draw_bindings.bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
     motion_geometry = 0;
 
@@ -491,8 +491,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // reach the occlusion count otherwise; skipped, they do not.
     static const bool skip_empty = bb_env_on("BB_SKIP_EMPTY_DRAWS");
     const bool empty_draw =
-        !pipeline->GetStages()[u32(Shader::SwStage::Fragment)] && !db_desc.first &&
-        std::ranges::none_of(std::span{cb_descs}.first(std::bit_width(
+        !pipeline->GetStages()[u32(Shader::SwStage::Fragment)] && !draw_bindings.db_desc.first &&
+        std::ranges::none_of(std::span{draw_bindings.cb_descs}.first(std::bit_width(
                                  pipeline->GetGraphicsKey().mrt_mask)),
                              [](const auto& cb) { return bool(cb.first); });
     // The game's depth decompress passes (DB_RENDER_CONTROL compress disables, resummarize,
@@ -505,20 +505,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                  render_control.stencil_compress_disable ||
                                  render_control.resummarize_enable || render_control.decompress_enable;
     if (empty_draw && (skip_empty || (decompress_pass && !keep_decompress))) {
-        bind_prepared = nullptr;
+        draw_bindings.bind_prepared = nullptr;
         return;
     }
     NoteUpscalerDraw(pipeline);
-    const PreparedDraw* draw_prepared = bind_prepared;
+    const PreparedDraw* draw_prepared = draw_bindings.bind_prepared;
     // bbport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
-    draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
+    draw_bindings.draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
     read_draw = {pipeline, index_offset, is_indexed};
     ui_trace_draw = {index_offset, is_indexed};
     const bool bound = BindResources(pipeline);
-    bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
-    const bool inputs_resolved = draw_inputs.resolved;
-    draw_inputs.pending = false;
+    draw_bindings.bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
+    const bool inputs_resolved = draw_bindings.draw_inputs.resolved;
+    draw_bindings.draw_inputs.pending = false;
     if (!bound) {
         read_draw = {};
         return;
@@ -555,7 +555,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         NoteInPlaceVertexReads(pipeline, is_indexed, index_offset);
     }
 
-    if (needs_barrier) {
+    if (draw_bindings.needs_barrier) {
         runtime.FlushBarriers();
     }
 
@@ -633,7 +633,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
             std::printf("\n");
         }
-        push_data.motion_param = 0;
+        draw_bindings.push_data.motion_param = 0;
         bool moving = !gated;
         if (!moving) {
             BB_SECTION(MotionGate);
@@ -675,7 +675,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
             }
             BB_SECTION(MotionPrepare);
-            push_data.motion_param = object_motion->PrepareDraw({
+            draw_bindings.push_data.motion_param = object_motion->PrepareDraw({
                 .shader = vs.pgm_hash,
                 .geometry = motion_geometry,
                 .indices = index_address,
@@ -708,15 +708,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }();
         trace_inputs && pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == trace_inputs) {
         traced_inputs.clear();
-        for (const auto& info : buffer_infos) {
+        for (const auto& info : draw_bindings.buffer_infos) {
             if (info.buffer && info.range != VK_WHOLE_SIZE && info.range <= 65536) {
                 traced_inputs.push_back({info.buffer, info.offset, info.range});
             }
         }
-        for (u32 i = 0; i < vertex_binds.num_buffers; ++i) {
-            if (vertex_binds.host_buffers[i] && vertex_binds.host_sizes[i] <= 65536) {
-                traced_inputs.push_back({vertex_binds.host_buffers[i], vertex_binds.host_offsets[i],
-                                         vertex_binds.host_sizes[i]});
+        for (u32 i = 0; i < draw_bindings.vertex_binds.num_buffers; ++i) {
+            if (draw_bindings.vertex_binds.host_buffers[i] && draw_bindings.vertex_binds.host_sizes[i] <= 65536) {
+                traced_inputs.push_back({draw_bindings.vertex_binds.host_buffers[i], draw_bindings.vertex_binds.host_offsets[i],
+                                         draw_bindings.vertex_binds.host_sizes[i]});
             }
         }
         traced_inputs_frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
@@ -750,8 +750,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         traced_pipeline && vs_info.pgm_hash == traced_pipeline) {
         static VkPipeline last_handle{};
         static std::array<float, 4> last_push{};
-        const std::array<float, 4> push{push_data.xscale, push_data.xoffset, push_data.yscale,
-                                        push_data.yoffset};
+        const std::array<float, 4> push{draw_bindings.push_data.xscale, draw_bindings.push_data.xoffset, draw_bindings.push_data.yscale,
+                                        draw_bindings.push_data.yoffset};
         static u32 prints = 0;
         if ((VkPipeline(handle) != last_handle || push != last_push) && prints++ < 2000) {
             std::printf("Pipeline trace: gpu frame %llu vs %016llx handle %p push %g %g %g %g "
@@ -828,7 +828,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 normals = entry.found_id;
             }
         }
-        vbao->OnAoPass(cb_descs[0].first, normals, upscaler->Accumulating());
+        vbao->OnAoPass(draw_bindings.cb_descs[0].first, normals, upscaler->Accumulating());
     }
     if (FrameCapture::Active()) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -843,7 +843,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             FrameCapture::Note(note);
         }
         // Shadow maps and clears: where the draw lands in its depth target and how it clears.
-        if (db_desc.first && (texture_cache.GetImage(db_desc.first).info.size.width >= 2048 ||
+        if (draw_bindings.db_desc.first && (texture_cache.GetImage(draw_bindings.db_desc.first).info.size.width >= 2048 ||
                               regs.depth_render_control.depth_clear_enable ||
                               regs.depth_render_control.stencil_clear_enable)) {
             const auto& vp = regs.viewports[0];
@@ -859,7 +859,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                           u32(regs.depth_render_control.stencil_clear_enable),
                           u32(state.depth_stencil_attachment.depth_clear),
                           (unsigned long long)regs.depth_htile_data_base.GetAddress(),
-                          u32(db_desc.second.view_info.range.base.layer),
+                          u32(draw_bindings.db_desc.second.view_info.range.base.layer),
                           u32(regs.depth_control.depth_func),
                           u32(regs.depth_control.depth_enable),
                           u32(regs.depth_control.depth_write_enable),
@@ -883,7 +883,7 @@ void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline) {
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
-                         cb_descs[0].first, db_desc.first,
+                         draw_bindings.cb_descs[0].first, draw_bindings.db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
 }
@@ -891,10 +891,10 @@ void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline) {
 void Rasterizer::ScaleToTarget(const GraphicsPipeline* pipeline) {
     UiEdgeStretch(pipeline);
     // Screen-space (clip disabled) draws into the upscaler's output-size images.
-    push_data.xscale *= target_scale[0];
-    push_data.xoffset *= target_scale[0];
-    push_data.yscale *= target_scale[1];
-    push_data.yoffset *= target_scale[1];
+    draw_bindings.push_data.xscale *= target_scale[0];
+    draw_bindings.push_data.xoffset *= target_scale[0];
+    draw_bindings.push_data.yscale *= target_scale[1];
+    draw_bindings.push_data.yoffset *= target_scale[1];
 }
 
 void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state,
@@ -907,8 +907,8 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     }
     // The upscaler's sub-pixel jitter, for geometry drawn with the scene depth.
     draw_jitter = {};
-    if (jitter_eligible && upscaler->Enabled() && db_desc.first &&
-        db_desc.first == camera_motion->Depth()) {
+    if (jitter_eligible && upscaler->Enabled() && draw_bindings.db_desc.first &&
+        draw_bindings.db_desc.first == camera_motion->Depth()) {
         draw_jitter = upscaler->Jitter();
     }
     // A new render pass sets its viewports and scissors again, even when the state tracker has
@@ -940,7 +940,7 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
         const auto& vps = ds.CurrentViewports();
         const auto& scs = ds.CurrentScissors();
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        const auto& image = texture_cache.GetImage(cb_descs[0].first).info;
+        const auto& image = texture_cache.GetImage(draw_bindings.cb_descs[0].first).info;
         std::printf("Display watch: gpu frame %llu flips %llu vs %08x ps %08x pass %ux%u image %ux%u scale %g,%g "
                     "vp %g,%g %gx%g sc %d,%d %ux%u clipoff %d push %g,%g,%g,%g\n",
                     (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed),
@@ -951,8 +951,8 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
                     vps.empty() ? 0.f : vps[0].width, vps.empty() ? 0.f : vps[0].height,
                     scs.empty() ? 0 : scs[0].offset.x, scs.empty() ? 0 : scs[0].offset.y,
                     scs.empty() ? 0u : scs[0].extent.width, scs.empty() ? 0u : scs[0].extent.height,
-                    int(Regs().IsClipDisabled()), push_data.xscale, push_data.xoffset,
-                    push_data.yscale, push_data.yoffset);
+                    int(Regs().IsClipDisabled()), draw_bindings.push_data.xscale, draw_bindings.push_data.xoffset,
+                    draw_bindings.push_data.yscale, draw_bindings.push_data.yoffset);
     }
     MarkPass(pipeline, state);
     const bool pass_begins = scheduler.WillBeginRendering(state);
@@ -974,8 +974,8 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
     // screen (docs/Flicker_2026-10-18.ru.md).
     {
         BB_SECTION(PipelineBind);
-        pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
-                                {buffer_infos.data(), buffer_infos.size()});
+        pipeline->BindResources(draw_bindings.set_writes, draw_bindings.push_data, {draw_bindings.image_infos.data(), draw_bindings.image_infos.size()},
+                                {draw_bindings.buffer_infos.data(), draw_bindings.buffer_infos.size()});
     }
 }
 
@@ -1094,7 +1094,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     const auto [buffer, base] =
         buffer_cache.ObtainBuffer(indirect.args, stride * max_count, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
+    draw_bindings.needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
     // The arguments checked on the GPU first (vk_indirect_guard.h): a dispatch, outside the
     // render pass.
     vk::Buffer checked_args = buffer->Handle();
@@ -1103,9 +1103,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (!indirect_guard) {
             indirect_guard = std::make_unique<IndirectGuard>(instance, scheduler);
         }
-        if (needs_barrier) {
+        if (draw_bindings.needs_barrier) {
             runtime.FlushBarriers();
-            needs_barrier = false;
+            draw_bindings.needs_barrier = false;
         }
         scheduler.EndRendering();
         std::tie(checked_args, checked_offset) =
@@ -1122,10 +1122,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     u64 count_offset;
     if (count_address != 0) {
         std::tie(count_buffer, count_offset) = buffer_cache.ObtainBuffer(count_address, 4, false);
-        needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
+        draw_bindings.needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
     }
 
-    if (needs_barrier) {
+    if (draw_bindings.needs_barrier) {
         runtime.FlushBarriers();
     }
 
@@ -1272,25 +1272,25 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
     parts[0] = state.width | u64(state.height) << 32;
     parts[1] = vs.pgm_hash;
     parts[2] = ps ? ps->pgm_hash : 0;
-    parts[3] = db_desc.first ? u64(texture_cache.GetImage(db_desc.first).info.pixel_format) : 0;
+    parts[3] = draw_bindings.db_desc.first ? u64(texture_cache.GetImage(draw_bindings.db_desc.first).info.pixel_format) : 0;
     for (u32 cb = 0; cb < state.num_color_attachments && cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
-        parts[4 + cb] = cb_descs[cb].first
-                            ? u64(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format) + 1
+        parts[4 + cb] = draw_bindings.cb_descs[cb].first
+                            ? u64(texture_cache.GetImage(draw_bindings.cb_descs[cb].first).info.pixel_format) + 1
                             : 0;
     }
     const u64 key = XXH3_64bits(parts.data(), sizeof(parts));
     profiler->Mark(key, [&] {
         std::string targets;
         for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
-            targets += cb_descs[cb].first
-                           ? vk::to_string(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format)
+            targets += draw_bindings.cb_descs[cb].first
+                           ? vk::to_string(texture_cache.GetImage(draw_bindings.cb_descs[cb].first).info.pixel_format)
                            : std::string{"-"};
             targets += ' ';
         }
         return fmt::format("pass {}x{} [{}] depth {} vs {:016x} ps {:016x}", state.width,
                            state.height, targets,
-                           db_desc.first ? vk::to_string(
-                                               texture_cache.GetImage(db_desc.first).info.pixel_format)
+                           draw_bindings.db_desc.first ? vk::to_string(
+                                               texture_cache.GetImage(draw_bindings.db_desc.first).info.pixel_format)
                                          : std::string{"-"},
                            vs.pgm_hash, ps ? ps->pgm_hash : 0);
     });

@@ -550,10 +550,11 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
                         v = std::sqrt(a);
                         break;
                     case Op::FSin:
-                        v = std::sin(a);
+                        // V_SIN/V_COS take revolutions, as the old frontend's emitter does.
+                        v = std::sin(6.28318548f * a);
                         break;
                     case Op::FCos:
-                        v = std::cos(a);
+                        v = std::cos(6.28318548f * a);
                         break;
                     case Op::FLdexp:
                         v = std::ldexp(a, s32(get(1, lane)));
@@ -998,8 +999,14 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
         case Op::PackNormU16:
             for (u32 lane = 0; lane < WaveLanes; ++lane) {
                 const auto pack = [](f32 v) -> u32 {
+                    // GLSL packUnorm2x16: clamp, scale by 65535 and round to nearest even
+                    // (the default IEEE rounding of roundEven). NaN is not defined by the
+                    // instruction; 0 keeps the interpreter deterministic.
+                    if (std::isnan(v)) {
+                        return 0;
+                    }
                     v = std::clamp(v, 0.0f, 1.0f);
-                    return u32(std::lround(v * 65535.0f)) & 0xffff;
+                    return u32(std::nearbyint(v * 65535.0f)) & 0xffff;
                 };
                 result.lanes[lane] = pack(AsF32(get(0, lane))) |
                                      (pack(AsF32(get(1, lane))) << 16);
@@ -1008,8 +1015,12 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
         case Op::PackNormI16:
             for (u32 lane = 0; lane < WaveLanes; ++lane) {
                 const auto pack = [](f32 v) -> u32 {
+                    // GLSL packSnorm2x16 scales by 32767 for both signs (not -32768).
+                    if (std::isnan(v)) {
+                        return 0;
+                    }
                     v = std::clamp(v, -1.0f, 1.0f);
-                    return u32(s32(std::lround(v * (v < 0 ? 32768.0f : 32767.0f)))) & 0xffff;
+                    return u32(s32(std::nearbyint(v * 32767.0f))) & 0xffff;
                 };
                 result.lanes[lane] = pack(AsF32(get(0, lane))) |
                                      (pack(AsF32(get(1, lane))) << 16);
@@ -1022,10 +1033,9 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
             break;
         case Op::PackI16:
             for (u32 lane = 0; lane < WaveLanes; ++lane) {
-                const auto pack = [](u64 v) -> u32 {
-                    const s64 s = std::clamp(s64(v), s64(-32768), s64(32767));
-                    return u32(s) & 0xffff;
-                };
+                // V_CVT_PK_I16_I32 keeps the low 16 bits of each dword; the old backend packs
+                // the fields and does not clamp them to the signed range.
+                const auto pack = [](u64 v) -> u32 { return u32(v) & 0xffff; };
                 result.lanes[lane] = pack(get(0, lane)) | (pack(get(1, lane)) << 16);
             }
             break;
@@ -1036,7 +1046,9 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
                     v = 0;
                 }
                 v = std::clamp(v, 0.0f, 255.0f);
-                const u32 byte = u32(std::lround(v));
+                // V_CVT_PK_U8_F32 rounds to nearest even before the clamp to a byte
+                // (vector_alu_ops.cpp); adding 0.5 rounded exact ties up instead.
+                const u32 byte = u32(std::nearbyint(v));
                 const u32 offset = (u32(get(1, lane)) & 3) * 8;
                 const u32 old = u32(get(2, lane));
                 result.lanes[lane] = (old & ~(0xffu << offset)) | (byte << offset);

@@ -95,11 +95,16 @@ void Emitter::EmitBufferMemory(const GcnV2::Inst& inst) {
         info.address_arg = 0;
         args.push_back(ReadOperand(pair, Type::B64));
     } else {
-        info.address_arg = 0;
-        args.push_back(ReadVgprDword(*this, vaddr));
+        // VADDR is the buffer index when idxen is set; the vector offset is the second VGPR
+        // with idxen and the first without it (the old frontend's BufferAddress,
+        // frontend/translate/vector_memory.cpp).
         if (idxen) {
             info.index_arg = u8(args.size());
-            args.push_back(ReadVgprDword(*this, vaddr + 1));
+            args.push_back(ReadVgprDword(*this, vaddr));
+        }
+        if (offen) {
+            info.address_arg = u8(args.size());
+            args.push_back(ReadVgprDword(*this, idxen ? vaddr + 1 : vaddr));
         }
     }
     info.soffset_arg = u8(args.size());
@@ -122,6 +127,14 @@ void Emitter::EmitBufferMemory(const GcnV2::Inst& inst) {
         }
     }
 
+    if ((store || atomic) && block != nullptr && block->divergent) {
+        // The store/atomic runs under the wave's EXEC mask: lanes outside it must not touch
+        // memory and their payload is the old (possibly undefined) register value. The v2
+        // register writeback is LaneSelect-masked, memory is not, so the mask is part of the
+        // node and the SPIR-V emitter predicates the access on the lane's bit.
+        info.exec_arg = u8(args.size());
+        args.push_back(Exec());
+    }
     if (store || lds) {
         AddMemoryVoid(inst, info, args);
         return;

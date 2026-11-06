@@ -24,7 +24,9 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                       const Spirv::ComputeInfo* compute, u32 user_data_binding,
                       const Plan::BufferFormatFetcher* formats,
                       const Spirv::GeometryInfo* geometry,
-                      const Spirv::VertexStageInfo* vertex, u32 resource_binding_base) {
+                      const Spirv::VertexStageInfo* vertex,
+                      const Spirv::FragmentStageInfo* fragment, u32 user_data_mask,
+                      bool user_data_vertex, bool buffer_offsets) {
     Translation out;
     const auto bytes =
         std::span<const u8>{reinterpret_cast<const u8*>(code.data()), code.size() * sizeof(u32)};
@@ -79,7 +81,8 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     Spirv::Error error;
     if (!Spirv::Generate(out.ir, out.cfg, out.dominators, out.tree, out.plan, stage, out.spirv,
                          &error, exports, subgroup_size, compute, geometry, nullptr,
-                         user_data_binding, vertex, resource_binding_base)) {
+                         user_data_binding, vertex, fragment, user_data_mask, user_data_vertex,
+                         buffer_offsets)) {
         out.reason = error.reason.empty() ? "unknown" : error.reason;
         out.detail = Trim(error.detail);
         return out;

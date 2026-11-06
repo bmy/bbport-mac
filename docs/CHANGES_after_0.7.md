@@ -7,11 +7,13 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
   display pass counter, which stood still without an upscaler: a level's data was promoted once
   per session and then read in place (20–25 FPS), and one out-of-VRAM mirror blocked new ones for
   the rest of the session. The deferred-copy line now reports this frame, not a running total.
-- **Own shader translator v2 (experimental, off by default)**: the GPU library now carries the
-  v2 GCN → SPIR-V chain (`gpu/shader/v2/`) and `BB_SHADER_V2=shadow`: every program the old path
-  compiles is translated again by v2, checked with SPIRV-Tools and discarded, so the game still
-  runs on the old translator. v2 needs a 64-lane subgroup and `spirv-check` scans a game's shader
-  archives without a GPU; the Windows cross-build, without SPIRV-Tools, reports modules unchecked.
+- **Own shader translator v2 (opt-in, `BB_SHADER_V2=on`; off by default)**: the GPU library now
+  carries the v2 GCN → SPIR-V chain (`gpu/shader/v2/`) and `BB_SHADER_V2=shadow`: every program
+  the old path compiles is translated again by v2, checked with SPIRV-Tools and discarded, so the
+  game still runs on the old translator. `BB_SHADER_V2=on` draws accepted vertex/fragment pairs
+  and compute dispatches through the v2 modules; unset, the old path is unchanged. v2 needs a
+  64-lane subgroup and `spirv-check` scans a game's shader archives without a GPU; the Windows
+  cross-build, without SPIRV-Tools, reports modules unchecked.
 - **End-of-pipe labels written by the CPU by default**: the 2026-11-02 A/B found no gain from
   GPU-written labels (PC within the 1 % run-to-run noise, Deck median +0.9 % in noise), and they
   are the suspected cause of the heap corruption in #32; the CPU now writes them after the GPU.
@@ -245,12 +247,13 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
   уровня копировались в VRAM один раз за сессию и дальше читались на месте (20–25 FPS), а одна
   неудача с зеркалом блокировала новые до конца сессии. Строка об отложенных копиях теперь
   показывает текущий кадр, а не накопленный итог.
-- **Собственный транслятор шейдеров v2 (экспериментально, по умолчанию выключен)**: в GPU-библиотеке
-  появилась цепочка v2 GCN → SPIR-V (`gpu/shader/v2/`) и `BB_SHADER_V2=shadow`: каждая программа,
-  которую компилирует старый путь, ещё раз переводится v2, проверяется SPIRV-Tools и
-  выбрасывается — игра по-прежнему идёт на старом трансляторе. v2 требует волну в 64 lane, а
-  `spirv-check` сканирует шейдерные архивы игры без GPU; в Windows-кросс-сборке без SPIRV-Tools
-  модули отмечаются как непроверенные.
+- **Собственный транслятор шейдеров v2 (opt-in, `BB_SHADER_V2=on`; по умолчанию выключен)**: в
+  GPU-библиотеке появилась цепочка v2 GCN → SPIR-V (`gpu/shader/v2/`) и `BB_SHADER_V2=shadow`:
+  каждая программа, которую компилирует старый путь, ещё раз переводится v2, проверяется
+  SPIRV-Tools и выбрасывается — игра по-прежнему идёт на старом трансляторе. `BB_SHADER_V2=on`
+  рисует принятые пары vertex/fragment и compute-диспетчи через модули v2; без переменной старый
+  путь не меняется. v2 требует волну в 64 lane, а `spirv-check` сканирует шейдерные архивы игры
+  без GPU; в Windows-кросс-сборке без SPIRV-Tools модули отмечаются как непроверенные.
 - **Метки конца конвейера по умолчанию пишет процессор**: A/B 2026-11-02 не нашёл выигрыша от
   GPU-меток (ПК в пределах 1 % шума между прогонами, Deck медиана +0,9 % в шуме), а также они —
   предполагаемая причина порчи кучи в #32; теперь метку после GPU пишет процессор.

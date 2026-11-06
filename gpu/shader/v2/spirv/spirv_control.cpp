@@ -21,6 +21,17 @@ Sirit::Id Builder::ExitLabel() {
     return exit_label_;
 }
 
+Sirit::Id Builder::BlockExit(u32 cfg_block) {
+    if (cfg_block < cfg_.blocks.size()) {
+        const u32 ir = program_.block_of_cfg[cfg_block];
+        if (ir != Ir::NoBlock && ir < block_exit_labels_.size() &&
+            block_exit_labels_[ir].value != 0) {
+            return block_exit_labels_[ir];
+        }
+    }
+    return CfgLabel(cfg_block);
+}
+
 Sirit::Id Builder::CfgLabel(u32 cfg_block) {
     if (cfg_block == Cfg::NoBlock || cfg_block >= cfg_.blocks.size() ||
         cfg_block == cfg_.exit) {
@@ -154,7 +165,7 @@ void Builder::EmitSplitMerge(u32 header) {
                     continue;
                 }
                 keys.push_back(pred);
-                parents.push_back(CfgLabel(pred));
+                parents.push_back(BlockExit(pred));
             }
             for (const u32 candidate : nested) {
                 keys.push_back(SplitKeyBase | candidate);
@@ -282,7 +293,10 @@ bool Builder::CollectControl(const Cfg::Node& node) {
     case NodeKind::Loop:
         break;
     case NodeKind::StateMachine:
-        return Fail("state_machine", "structured fallback is outside the first slice");
+        // The whole-function fallback: the emitter switches on a state variable instead of
+        // relying on the structured tree. It has no selection/loop merges of its own.
+        state_machine_ = true;
+        return true;
     case NodeKind::Block:
     case NodeKind::Break:
     case NodeKind::Continue:
@@ -392,7 +406,7 @@ void Builder::EmitPhi(const Ir::Block& block, u32 phi_index, const Ir::Phi& phi)
             continue;
         }
         record.keys.push_back(pred);
-        record.parents.push_back(CfgLabel(pred));
+        record.parents.push_back(BlockExit(pred));
     }
     // A split block that branches here is a predecessor even when no CFG edge was redirected
     // to it; nested split blocks branch to the split of their enclosing construct instead.
@@ -466,7 +480,7 @@ void Builder::EmitContinuePhis(u32 header, Sirit::Id label) {
                 continue; // represented by the split entry below
             }
             record.keys.push_back(pred);
-            record.parents.push_back(CfgLabel(pred));
+            record.parents.push_back(BlockExit(pred));
         }
         // A construct that joins at this loop header has its split block on the way to the
         // continue target, so that split is a predecessor of the continue block; the values
@@ -541,86 +555,9 @@ void Builder::EmitTerminator(const Ir::Block& block) {
         Fail("branch_without_merge", "block " + std::to_string(cfg_block));
         return;
     }
-    const auto value_of_var = [&](Ir::VarKind kind, Ir::Type type) -> Sirit::Id {
-        const u32 var = Ir::VariableId(kind, 0);
-        for (auto it = block.insts.rbegin(); it != block.insts.rend(); ++it) {
-            if (it->result != Ir::NoValue && program_.Value(it->result).var == var) {
-                return Value(it->result);
-            }
-        }
-        for (const Ir::Phi& phi : block.phis) {
-            if (phi.var == var) {
-                return Value(phi.result);
-            }
-        }
-        // The reaching definition of SCC/VCC/EXEC is the last definition in the nearest
-        // dominator. Scan the IR block that corresponds to each dominator, not the machine
-        // instruction range: the machine index range says nothing about the IR value list.
-        u32 cfg_it = dominators_.idom[cfg_block];
-        for (u32 guard = 0; guard <= cfg_.blocks.size(); ++guard) {
-            if (cfg_it == Cfg::NoBlock || cfg_it >= cfg_.blocks.size()) {
-                break;
-            }
-            const u32 ir_block = cfg_it < ir_of_cfg_.size() ? ir_of_cfg_[cfg_it] : Ir::NoBlock;
-            if (ir_block != Ir::NoBlock && ir_block < program_.blocks.size()) {
-                const Ir::Block& dominator = program_.blocks[ir_block];
-                for (auto it = dominator.insts.rbegin(); it != dominator.insts.rend(); ++it) {
-                    if (it->result != Ir::NoValue && program_.Value(it->result).var == var) {
-                        return Value(it->result);
-                    }
-                }
-                for (const Ir::Phi& phi : dominator.phis) {
-                    if (phi.var == var) {
-                        return Value(phi.result);
-                    }
-                }
-            }
-            if (cfg_it == cfg_.entry) {
-                return EntryValueOfVar(var, type);
-            }
-            const u32 next = dominators_.idom[cfg_it];
-            if (next == cfg_it) {
-                break;
-            }
-            cfg_it = next;
-        }
-        return EntryValueOfVar(var, type);
-    };
-    Sirit::Id condition{};
-    switch (block.cond) {
-    case Cfg::BranchCond::Scc0: {
-        const Sirit::Id scc = value_of_var(Ir::VarKind::Scc, Ir::Type::U1);
-        condition = module_.OpLogicalNot(T(Basic::Bool), scc);
-        break;
-    }
-    case Cfg::BranchCond::Scc1:
-        condition = value_of_var(Ir::VarKind::Scc, Ir::Type::U1);
-        break;
-    case Cfg::BranchCond::Vccz:
-    case Cfg::BranchCond::Execz: {
-        const Sirit::Id v = value_of_var(block.cond == Cfg::BranchCond::Vccz
-                                             ? Ir::VarKind::Vcc
-                                             : Ir::VarKind::Exec,
-                                         Ir::Type::B64);
-        condition = module_.OpIEqual(T(Basic::Bool), AsU64(v), ConstU64(0));
-        break;
-    }
-    case Cfg::BranchCond::Vccnz:
-    case Cfg::BranchCond::Execnz: {
-        const Sirit::Id v = value_of_var(block.cond == Cfg::BranchCond::Vccnz
-                                             ? Ir::VarKind::Vcc
-                                             : Ir::VarKind::Exec,
-                                         Ir::Type::B64);
-        condition = module_.OpINotEqual(T(Basic::Bool), AsU64(v), ConstU64(0));
-        break;
-    }
-    case Cfg::BranchCond::Indirect:
-        Fail("indirect_branch", "block " + std::to_string(cfg_block));
+    Sirit::Id condition = BranchCondition(block);
+    if (failed_) {
         return;
-    case Cfg::BranchCond::None:
-    case Cfg::BranchCond::End:
-        condition = ConstBool(true);
-        break;
     }
     emit_merge();
     module_.OpBranchConditional(condition, BranchTarget(cfg_block, cfg.succ[0].target),

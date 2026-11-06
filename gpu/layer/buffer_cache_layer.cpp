@@ -63,17 +63,24 @@ void BufferCache::LayerPromote(const std::vector<u64>& blocks) {
         const u64 def = instance.GetTotalMemoryBudget() <= (u64{4} << 30) ? 32 : 256;
         return u64(env && *env ? std::strtoull(env, nullptr, 10) : def) << 20;
     }();
-    static u64 budget_frame = ~0ULL, spent = 0, deferred_bytes = 0;
-    const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
+    // The budget rolls with presented frames, not gpu_frames: that one moves only with the
+    // display pass (camera motion or the FSR 1 display path), so with BB_UPSCALER=none it stood
+    // still and the budget was spent once for the whole session. Every later copy went back into
+    // promote_candidates "for later frames" that never came: the level was read in place for
+    // minutes (84k lines, 20-25 FPS).
+    static u64 budget_frame = ~0ULL, spent = 0, deferred_this_frame = 0, reported_deferred = 0;
+    const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
     if (frame != budget_frame) {
         budget_frame = frame;
         spent = 0;
+        deferred_this_frame = 0;
+        reported_deferred = 0;
     }
     const auto promote_run = [&](u64 first, u64 end) -> u64 {
         const u64 bytes = (end - first) << block_shift;
         if (frame_budget != 0 && spent != 0 && spent + bytes > frame_budget) {
             promote_candidates.Add({first, end});
-            deferred_bytes += bytes;
+            deferred_this_frame += bytes;
             return 0;
         }
         spent += bytes;
@@ -117,12 +124,11 @@ void BufferCache::LayerPromote(const std::vector<u64>& blocks) {
         }
         promoted += moved;
     }
-    static u64 reported_deferred = 0;
-    if ((deferred_bytes >> 28) != (reported_deferred >> 28)) {
-        reported_deferred = deferred_bytes;
-        std::printf("Layer memory: %llu MiB of copies to VRAM left for later frames (budget %llu "
+    if ((deferred_this_frame >> 28) != (reported_deferred >> 28)) {
+        reported_deferred = deferred_this_frame;
+        std::printf("Layer memory: %llu MiB of copies to VRAM deferred this frame (budget %llu "
                     "MiB a frame)\n",
-                    (unsigned long long)(deferred_bytes >> 20),
+                    (unsigned long long)(deferred_this_frame >> 20),
                     (unsigned long long)(frame_budget >> 20));
     }
 }
@@ -351,7 +357,7 @@ bool BufferCache::LayerMergeAcross(u64 first, u64 end) {
     const VAddr start = lo << block_shift;
     const u64 bytes = (hi - lo) << block_shift;
     if (!LayerPooledFor(bytes) &&
-        layer_mirror_retry.Blocked(BbStats::gpu_frames.load(std::memory_order_relaxed))) {
+        layer_mirror_retry.Blocked(BbStats::frame_number.load(std::memory_order_relaxed))) {
         return false; // no driver allocation during the retry wait
     }
     if (!LayerRoomFor(bytes)) {
@@ -412,7 +418,7 @@ u64 BufferCache::LayerPromoteInto(u64 first, u64 end, u64 lo, u64 hi,
         // a new mirror: after one found no room in VRAM, no driver allocation is attempted until
         // the retry frame. A size class already in the pool needs none and is not held back. The
         // runs stay candidates and are read in place meanwhile.
-        const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
+        const u64 frame = BbStats::frame_number.load(std::memory_order_relaxed);
         if (!LayerPooledFor(bytes) && layer_mirror_retry.Blocked(frame)) {
             BbStats::mirror_deferred.fetch_add(1, std::memory_order_relaxed);
             BbStats::mirror_copies_waiting.store(true, std::memory_order_relaxed);
@@ -758,7 +764,7 @@ std::unique_ptr<Buffer> BufferCache::LayerNewMirror(VAddr start, u64 bytes) {
         static std::atomic<u32> printed{0};
         refused.fetch_add(1, std::memory_order_relaxed);
         BbStats::mirror_no_room.fetch_add(1, std::memory_order_relaxed);
-        layer_mirror_retry.Failed(BbStats::gpu_frames.load(std::memory_order_relaxed));
+        layer_mirror_retry.Failed(BbStats::frame_number.load(std::memory_order_relaxed));
         VramPressure::NoteOutOfMemory();
         const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
         if (now - printed.load(std::memory_order_relaxed) >= 10) {
@@ -780,7 +786,7 @@ std::unique_ptr<Buffer> BufferCache::LayerNewMirror(VAddr start, u64 bytes) {
         // Required DEVICE_LOCAL makes this impossible; do not use a system-memory copy if a
         // driver/allocator still returns one.
         BbStats::mirror_not_device_local.fetch_add(1, std::memory_order_relaxed);
-        layer_mirror_retry.Failed(BbStats::gpu_frames.load(std::memory_order_relaxed));
+        layer_mirror_retry.Failed(BbStats::frame_number.load(std::memory_order_relaxed));
         std::printf("Layer memory: a mirror of %llu MiB came back outside VRAM; read in place\n",
                     (unsigned long long)(size_class >> 20));
         return nullptr;
@@ -822,8 +828,10 @@ void BufferCache::LayerDrainMirrorFrees() {
         const char* env = bb_env("BB_MIRROR_FREE_MB_PER_FRAME");
         return u64(env && *env ? std::strtoull(env, nullptr, 10) : 64) << 20;
     }();
+    // As LayerPromote: presented frames, which move with BB_UPSCALER=none too (gpu_frames did not,
+    // so the 64 MiB budget lasted the whole session).
     static u64 frame = ~0ULL, freed = 0;
-    const u64 now = BbStats::gpu_frames.load(std::memory_order_relaxed);
+    const u64 now = BbStats::frame_number.load(std::memory_order_relaxed);
     if (now != frame) {
         frame = now;
         freed = 0;
@@ -1316,7 +1324,7 @@ u64 BufferCache::LayerCompactMirrors(u64 wanted) {
     }();
     // Compaction makes mirrors; after one found no room, wait like the promotions do (it is called
     // from every binding through LayerYieldToImages, and each attempt would extend the wait).
-    if (layer_mirror_retry.Blocked(BbStats::gpu_frames.load(std::memory_order_relaxed))) {
+    if (layer_mirror_retry.Blocked(BbStats::frame_number.load(std::memory_order_relaxed))) {
         return 0;
     }
     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);

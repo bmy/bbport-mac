@@ -2,6 +2,11 @@
 
 Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborne_pc/releases/tag/0.7), for the next release.
 
+- **`upscaler=none`: level data no longer stuck in system memory**: the layer's copy budget,
+  the mirror-free budget and the VRAM-retry wait now count presented frames instead of the
+  display pass counter, which stood still without an upscaler: a level's data was promoted once
+  per session and then read in place (20–25 FPS), and one out-of-VRAM mirror blocked new ones for
+  the rest of the session. The deferred-copy line now reports this frame, not a running total.
 - **Own shader translator v2 (experimental, off by default)**: the GPU library now carries the
   v2 GCN → SPIR-V chain (`gpu/shader/v2/`) and `BB_SHADER_V2=shadow`: every program the old path
   compiles is translated again by v2, checked with SPIRV-Tools and discarded, so the game still
@@ -234,6 +239,12 @@ Changes in the source tree since [0.7](https://github.com/deadinside28/bloodborn
 
 ## Русский
 
+- **`upscaler=none`: данные уровня больше не застревают в системной памяти**: бюджет копий
+  слоя, бюджет освобождения зеркал и пауза повтора при нехватке VRAM теперь считаются по
+  представленным кадрам, а не по счётчику display pass, который без апскейлера стоял: данные
+  уровня копировались в VRAM один раз за сессию и дальше читались на месте (20–25 FPS), а одна
+  неудача с зеркалом блокировала новые до конца сессии. Строка об отложенных копиях теперь
+  показывает текущий кадр, а не накопленный итог.
 - **Собственный транслятор шейдеров v2 (экспериментально, по умолчанию выключен)**: в GPU-библиотеке
   появилась цепочка v2 GCN → SPIR-V (`gpu/shader/v2/`) и `BB_SHADER_V2=shadow`: каждая программа,
   которую компилирует старый путь, ещё раз переводится v2, проверяется SPIRV-Tools и

@@ -21,6 +21,8 @@ uint64_t runtime_experiment_bits;
 // Speculative guest reads (draw preparation): a fault there jumps back (remote_back.cpp).
 __thread sigjmp_buf* runtime_fault_recover;
 volatile int runtime_restarting;
+// BB_FAULT_WAIT (probe.c): Linux only, and libbbgpu's weak reference needs a definition here.
+void bb_fault_wait(const char*) {}
 
 int32_t* runtime_errno(void) {
     static thread_local int32_t value;

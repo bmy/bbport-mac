@@ -772,9 +772,18 @@ void Instance::CreateAllocator() {
     // The driver's own heap budget (VK_EXT_memory_budget, enabled with the device) instead of
     // VMA's 80 % estimate: a dedicated allocation could be moved to a host-visible memory type
     // when the estimate was past while the driver still had room (2026-10-30).
+#ifdef __APPLE__
+    // bbport (macOS): not KosmicKrisp's: its heap budget is the usage plus most of the free pages
+    // (about 1 GB above the usage on a busy Mac), so a loading burst past it would be refused
+    // (out of device memory, and the image fallback asks within the same budget). VMA's estimate
+    // of the working-set limit stays, as before.
+    const bool vma_budget = false;
+#else
+    const bool vma_budget = ext.memory_budget;
+#endif
     const VmaAllocatorCreateFlags flags =
         VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT |
-        (ext.memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
+        (vma_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
     const VmaAllocatorCreateInfo info{
         .flags = flags,
         .physicalDevice = physical_device,
@@ -786,7 +795,7 @@ void Instance::CreateAllocator() {
         .vulkanApiVersion = TargetVulkanApiVersion,
     };
     Check<"create the memory allocator">(vk::Result(vmaCreateAllocator(&info, &allocator)));
-    if (ext.memory_budget) {
+    if (vma_budget) {
         std::printf("GPU: VMA budget from the driver (VK_EXT_memory_budget)\n");
     }
     stats_instance = this;

@@ -13,3 +13,13 @@ patches here to its working tree when they are not applied yet:
   SPIR-V) and `ffxVkJobMark` (BB_FG_PROFILE marks) hooks, and the frame interpolation context's
   BB_FG_PROFILE line. Incremental on top of 0001 and 0002; without it the build links with
   undefined references to both hooks (#404).
+
+bbport (macOS) adds (applied in name order with upstream's):
+
+- `0002-Narrow-FSR3-debug-messages-on-stderr.patch`: portable FSR 3's messages printed narrow
+  (`fwprintf` made stderr wide-oriented for the whole process, and the host's own `fprintf`
+  diagnostics were then dropped).
+- `0004-...`: a unified-memory fallback in `findMemoryTypeIndex` (KosmicKrisp has one memory
+  type, device-local and host-visible).
+- `0005-...`: every FFX Vulkan backend failure says where (`ffx_vk.cpp:<line>` on stderr).
+  Made on top of upstream's 0003 (was 0003 before upstream's 0003 came).

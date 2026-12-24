@@ -35,11 +35,23 @@ if [[ ! -f gpu/third_party/fsr-vulkan/CMakeLists.txt || ! -f gpu/third_party/img
       ! -f third_party/LibAtrac9/C/src/libatrac9.h ]]; then
     git submodule update --init --recursive
 fi
-for patch in gpu/patches/fsr-vulkan/*.patch; do
-    if ! git -C gpu/third_party/fsr-vulkan apply --reverse --check "$PWD/$patch" 2>/dev/null; then
-        git -C gpu/third_party/fsr-vulkan apply "$PWD/$patch"
-    fi
-done
+# This port's FSR-Vulkan changes (gpu/patches/fsr-vulkan), applied in name order to the
+# submodule's working tree when not applied yet. A tree patched by another version of them (a
+# branch switch, an update: issue #124 upstream) takes them neither way: the tree holds nothing
+# but these patches, so it is reset and they are applied again.
+fsr_patches_apply() {
+    local patch
+    for patch in gpu/patches/fsr-vulkan/*.patch; do
+        if ! git -C gpu/third_party/fsr-vulkan apply --reverse --check "$PWD/$patch" 2>/dev/null; then
+            git -C gpu/third_party/fsr-vulkan apply "$PWD/$patch" 2>/dev/null || return 1
+        fi
+    done
+}
+if ! fsr_patches_apply; then
+    echo 'FSR-Vulkan: patched by another version of the port; resetting it and patching again'
+    git -C gpu/third_party/fsr-vulkan checkout -q -- . && git -C gpu/third_party/fsr-vulkan clean -qfd
+    fsr_patches_apply || { echo "STOP: gpu/patches/fsr-vulkan does not apply to FSR-Vulkan" >&2; exit 1; }
+fi
 
 if [[ -z ${BB_SKIP_GPU:-} ]]; then
     echo "=== GPU library (x86-64)"

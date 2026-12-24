@@ -5,11 +5,12 @@ import argparse
 import json
 import struct
 from pathlib import Path
+from game_files import GameFiles
 from prepare import sfo
 
 
 def prepare(game, out, sku='full'):
-    values=sfo((game/'sce_sys/param.sfo').read_bytes())
+    values=sfo(GameFiles(game).read_bytes('sce_sys/param.sfo'))
     params=[values.get(f'USER_DEFINED_PARAM_{i}',0) for i in range(1,5)]
     if any(type(v) is not int or not 0<=v<=0xffffffff for v in params):
         raise ValueError('invalid user-defined parameter')

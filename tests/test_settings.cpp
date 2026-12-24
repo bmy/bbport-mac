@@ -78,7 +78,7 @@ int main() {
     assert(s.frame_generation == BbSettings::FrameGenDlss && s.frame_generation_multiplier == 3);
     write_frame_gen("frame_generation=fsr3\nframe_generation_multiplier=9\n");
     BbSettings::Load();
-    assert(s.frame_generation == BbSettings::FrameGenOff && s.frame_generation_multiplier == 4);
+    assert(s.frame_generation == BbSettings::FrameGenFsr3 && s.frame_generation_multiplier == 4);
     setenv("BB_FRAME_GEN", "1", 1);
     BbSettings::Load();
     assert(s.frame_generation == BbSettings::FrameGenFsr3);
@@ -93,7 +93,7 @@ int main() {
     unsetenv("BB_FRAME_GEN_MULTIPLIER");
     write_frame_gen("frame_generation=1\n");
     BbSettings::Load();
-    assert(s.frame_generation == BbSettings::FrameGenOff); // FSR 3.1 without BB_FRAME_GEN
+    assert(s.frame_generation == BbSettings::FrameGenFsr3); // "1": FSR 3.1, as earlier versions wrote
     s.frame_generation = BbSettings::FrameGenDlss;
     s.frame_generation_multiplier = 4;
     BbSettings::Save();

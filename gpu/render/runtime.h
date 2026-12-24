@@ -134,6 +134,16 @@ public:
     bool HasPendingWrites() const {
         return global_write || bool(pending_writes);
     }
+    /// AccessBuffer for a binding of the game's memory at `guest`: its write is also known by the
+    /// game's address (PagedReadNeedsBarrier).
+    void AccessGuestBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
+                           vk::PipelineStageFlags2 stage, vk::AccessFlags2 access, VAddr guest);
+    /// Whether a paged binding reading the game's memory in [address, address + size) must wait
+    /// for a barrier: a write through the page table, a write of unknown address (copies,
+    /// uploads), or a binding's write over that range. inFAMOUS Second Son: 518 dispatches a
+    /// frame, each writing a few KiB next to the last one's and reading a large table paged,
+    /// had a barrier each (1.8 ms of the frame's GPU time).
+    bool PagedReadNeedsBarrier(VAddr address, u64 size) const;
 
     /// Records the queued barriers (memory and image layouts).
     [[gnu::noinline]] void FlushBarriers();
@@ -173,6 +183,8 @@ private:
     vk::AccessFlags2 pending_writes{};         ///< their write accesses
     bool global_write = false;                 ///< AccessGlobal wrote since the last barrier
     std::vector<Common::UniqueFunction<void>> retired; ///< Retire, until ReleaseRetired
+    bool unknown_write = false;                ///< a buffer write not known by the game's address
+    AccessTracker guest_writes;                ///< binding writes by the game's address
 };
 
 } // namespace Vulkan

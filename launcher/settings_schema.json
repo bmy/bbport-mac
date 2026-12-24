@@ -59,11 +59,37 @@
       "fr_FR": "Dossier du jeu (CUSA03173)"
      },
      "description": {
-      "ru": "Распакованная игра с обновлением 1.09: папка, в которой лежат eboot.bin и dvdroot_ps4.",
-      "en": "The unpacked game with the 1.09 update: the folder holding eboot.bin and dvdroot_ps4.",
-      "pt_BR": "O jogo extraído com a atualização 1.09: a pasta que contém eboot.bin e dvdroot_ps4.",
-      "zh_CN": "带 1.09 更新的已解包游戏：包含 eboot.bin 和 dvdroot_ps4 的文件夹。",
-      "fr_FR": "Le jeu décompressé avec la mise à jour 1.09 : le dossier contenant eboot.bin et dvdroot_ps4."
+      "ru": "Распакованная игра: папка с dvdroot_ps4 (eboot.bin может лежать в папке обновления).",
+      "en": "The unpacked game: the folder with dvdroot_ps4 (eboot.bin may be in the update folder).",
+      "pt_BR": "O jogo extraído: a pasta com dvdroot_ps4 (o eboot.bin pode estar na pasta de atualização).",
+      "zh_CN": "已解包的游戏：包含 dvdroot_ps4 的文件夹（eboot.bin 可以在更新文件夹中）。",
+      "fr_FR": "Le jeu décompressé : le dossier contenant dvdroot_ps4 (eboot.bin peut être dans le dossier de mise à jour)."
+     },
+     "group": {
+      "ru": "Папки",
+      "en": "Folders",
+      "pt_BR": "Pastas",
+      "zh_CN": "文件夹",
+      "fr_FR": "Dossiers"
+     }
+    },
+    {
+     "key": "update_dir",
+     "type": "special",
+     "store": "settings",
+     "title": {
+      "ru": "Папка обновления (необязательно)",
+      "en": "Update folder (optional)",
+      "pt_BR": "Pasta de atualização (opcional)",
+      "zh_CN": "更新文件夹（可选）",
+      "fr_FR": "Dossier de mise à jour (facultatif)"
+     },
+     "description": {
+      "ru": "Дамп обновления 1.09: его eboot.bin, sce_module и файлы заменяют файлы игры. Пусто — искать папку <игра>-UPDATE рядом с папкой игры.",
+      "en": "The dumped 1.09 update: its eboot.bin, sce_module and files take the place of the game's. Empty: look for <game>-UPDATE beside the game folder.",
+      "pt_BR": "O dump da atualização 1.09: o eboot.bin, sce_module e os arquivos dela substituem os do jogo. Vazio: procurar <game>-UPDATE ao lado da pasta do jogo.",
+      "zh_CN": "1.09 更新的转储：其中的 eboot.bin、sce_module 和文件替代游戏文件。留空则在游戏文件夹旁查找 <game>-UPDATE。",
+      "fr_FR": "Le dump de la mise à jour 1.09 : son eboot.bin, sce_module et ses fichiers remplacent ceux du jeu. Vide : chercher <game>-UPDATE à côté du dossier du jeu."
      },
      "group": {
       "ru": "Папки",
@@ -466,8 +492,8 @@
       },
       {
        "value": "fsr411",
-       "ru": "FSR 4.1.1",
-       "en": "FSR 4.1.1",
+       "ru": "FSR 4.1.x",
+       "en": "FSR 4.1.x",
        "description": {
         "ru": "Новая модель AMD (нужна своя DLL AMD, см. ниже).",
         "en": "AMD's newer model (needs your own AMD DLL, see below).",
@@ -475,9 +501,9 @@
         "zh_CN": "AMD 的较新模型（需要你自己的 AMD DLL，见下文）。",
         "fr_FR": "Le modèle plus récent d'AMD (nécessite votre propre DLL AMD, voir plus bas)."
        },
-       "pt_BR": "FSR 4.1.1",
-       "zh_CN": "FSR 4.1.1",
-       "fr_FR": "FSR 4.1.1"
+       "pt_BR": "FSR 4.1.x",
+       "zh_CN": "FSR 4.1.x",
+       "fr_FR": "FSR 4.1.x"
       },
       {
        "value": "fsr3",
@@ -685,11 +711,11 @@
       "fr_FR": "Fichiers de l'upscaler"
      },
      "description": {
-      "ru": "Что нужно выбранному апскейлеру: библиотеки NVIDIA для DLSS, модель FSR 4, набор FSR 4.1.1 из своей DLL AMD.",
-      "en": "What the chosen upscaler needs: NVIDIA's libraries for DLSS, the FSR 4 model, the FSR 4.1.1 set from your AMD DLL.",
-      "pt_BR": "O que o upscaler escolhido precisa: as bibliotecas da NVIDIA para o DLSS, o modelo do FSR 4, o conjunto do FSR 4.1.1 a partir da sua DLL da AMD.",
-      "zh_CN": "所选超分需要的文件：DLSS 需要 NVIDIA 库，FSR 4 需要模型，FSR 4.1.1 需要由你的 AMD DLL 生成的文件集。",
-      "fr_FR": "Ce dont l'upscaler choisi a besoin : les bibliothèques NVIDIA pour DLSS, le modèle FSR 4, l'ensemble FSR 4.1.1 tiré de votre DLL AMD."
+      "ru": "Что нужно выбранному апскейлеру: библиотеки NVIDIA для DLSS, модель FSR 4, набор FSR 4.1.x из своей DLL AMD.",
+      "en": "What the chosen upscaler needs: NVIDIA's libraries for DLSS, the FSR 4 model, the FSR 4.1.x set from your AMD DLL.",
+      "pt_BR": "O que o upscaler escolhido precisa: as bibliotecas da NVIDIA para o DLSS, o modelo do FSR 4, o conjunto do FSR 4.1.x a partir da sua DLL da AMD.",
+      "zh_CN": "所选超分需要的文件：DLSS 需要 NVIDIA 库，FSR 4 需要模型，FSR 4.1.x 需要由你的 AMD DLL 生成的文件集。",
+      "fr_FR": "Ce dont l'upscaler choisi a besoin : les bibliothèques NVIDIA pour DLSS, le modèle FSR 4, l'ensemble FSR 4.1.x tiré de votre DLL AMD."
      },
      "platforms": [
       "windows"

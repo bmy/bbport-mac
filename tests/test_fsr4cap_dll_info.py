@@ -72,6 +72,14 @@ class DllInfoTests(unittest.TestCase):
         self.assertEqual(dll_info.exports(b"MZ" + bytes(64)), set())
         self.assertEqual(dll_info.exports(b""), set())
 
+    def test_4_1_2_warns_about_driver_models(self):
+        # On RDNA2 4.1.2 uses its own INT8 model instead of the driver's (#408).
+        upscaler = fake_dll(self.root / "amd_fidelityfx_upscaler_dx12.dll", (4, 1, 2, 4555),
+                            ["v07_fp8_no_scale"], FFX_API)
+        status, problem, details = dll_info.inspect(upscaler)
+        self.assertEqual((status, problem), (0, None))
+        self.assertIn("4.1.1.2740", details["warning"])
+
     def test_without_exports_the_optiscaler_loader_one_folder_up(self):
         upscaler = fake_dll(self.root / "FSR4_LATEST/amd_fidelityfx_upscaler_dx12.dll", (4, 1, 1, 2740),
                             ["v07_fp8_no_scale"])

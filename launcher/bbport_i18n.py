@@ -9,6 +9,9 @@ otherwise).
 import os
 
 EN = {
+    "Модели FSR 4.1.2 (INT8 RDNA2, INT8 Lite)": "FSR 4.1.2's models (INT8 RDNA2, INT8 Lite)",
+    "Одна amd_fidelityfx_upscaler_dx12.dll из AMD FSR SDK 2.4 или DLL 4.1.x вместе с драйверным amdxcffx64.dll (Adrenalin 26.10.1+, или его установщик .exe); ~4 минуты. Модель выбирается в меню игры": "AMD FSR SDK 2.4's amd_fidelityfx_upscaler_dx12.dll alone, or a 4.1.x DLL together with the driver's amdxcffx64.dll (Adrenalin 26.10.1+, or its .exe installer); ~4 minutes. The model is chosen in the game's menu",
+    "DLL AMD FSR SDK 2.4 (amd_fidelityfx_upscaler_dx12.dll 4.1.2), установщик Adrenalin (.exe) или amdxcffx64.dll": "AMD FSR SDK 2.4's DLL (amd_fidelityfx_upscaler_dx12.dll 4.1.2), the Adrenalin installer (.exe) or amdxcffx64.dll",
     "Качество изображения": "Image quality",
     "Библиотеки AMD и NVIDIA": "AMD and NVIDIA libraries",
     "Свои файлы AMD и NVIDIA: порт их не распространяет": "Your own AMD and NVIDIA files: the port does not ship them",
@@ -63,6 +66,16 @@ EN = {
     "Игра": "Game",
     "Папка игры (CUSA03173)": "Game folder (CUSA03173)",
     "Выбрать папку с eboot.bin": "Choose the folder with eboot.bin",
+
+    "Папка обновления (необязательно)": "Update folder (optional)",
+    "Выбрать папку обновления": "Choose the update folder",
+    "Вернуть автопоиск": "Back to automatic",
+    "Авто: {}": "Auto: {}",
+    "Авто: папка не найдена": "Auto: no folder found",
+    "eboot.bin найден в папке обновления": "eboot.bin found in the update folder",
+    "В папке обновления нет eboot.bin": "The update folder has no eboot.bin",
+    "Папка обновления не найдена: берутся файлы игры": "No update folder found: the game's files are used",
+    "Папка обновления": "Update folder",
     "Открыть в файловом менеджере": "Open in the file manager",
     "Папка сохранений": "Saves folder",
     "Выбрать папку сохранений": "Choose the saves folder",
@@ -111,14 +124,14 @@ EN = {
         "The game opens the main menu offline at once (a game patch)",
     "Основной": "Primary",
     ", основной": ", primary",
-    "Нужно обновление 1.09: скопируйте файлы дампа обновления 1.09 в папку игры с заменой (найдена версия {})":
-        "The 1.09 update is needed: copy the dumped 1.09 update into the game folder, replacing files (found version {})",
-    "eboot.bin не от версии 1.09: скопируйте eboot.bin из дампа обновления 1.09 в папку игры с заменой":
-        "eboot.bin is not from 1.09: copy eboot.bin from the dumped 1.09 update into the game folder, replacing it",
+    "Нужно обновление 1.09: укажите папку обновления в лаунчере или положите дамп обновления рядом с папкой игры как CUSA03173-UPDATE (найдена версия {})":
+        "The 1.09 update is needed: choose its folder in the launcher, or put the dumped update beside the game folder as CUSA03173-UPDATE (found version {})",
+    "eboot.bin не от версии 1.09: укажите папку обновления с eboot.bin 1.09 или замените eboot.bin в папке игры":
+        "eboot.bin is not from 1.09: choose the update folder with the 1.09 eboot.bin, or replace eboot.bin in the game folder",
     "Это не магазинное издание Bloodborne (найдено {}): нужен Bloodborne любого региона с обновлением 1.09":
         "Not a retail release of Bloodborne (found {}): Bloodborne from any region with update 1.09 is needed",
-    "eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Скопируйте чистый eboot.bin из дампа обновления 1.09 в папку игры с заменой":
-        "This eboot.bin has Lance McDonald's 60 fps patch baked in, which crashes the game in the gestures menu: copy a clean eboot.bin from the dumped 1.09 update into the game folder, replacing it",
+    "eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Укажите папку обновления с чистым eboot.bin 1.09 или замените этот eboot.bin":
+        "This eboot.bin has Lance McDonald's 60 fps patch baked in, which crashes the game in the gestures menu: choose the update folder with a clean 1.09 eboot.bin, or replace this eboot.bin",
     "eboot.bin не читается как расшифрованный исполняемый файл PS4: сделайте дамп заново":
         "eboot.bin cannot be read as a decrypted PS4 executable: dump the game again",
     "Файлы игры повреждены при распаковке: шейдеры не распаковываются, игра зависнет на загрузке. Распакуйте игру и обновление 1.09 заново исправленным инструментом (issue #81)":
@@ -210,7 +223,7 @@ EN = {
     "Ассеты для выбранного режима найдены": "Assets for the selected mode found",
     "{}. Соберите FSR 4.1.1 из своей DLL кнопкой «Выбрать DLL…» ниже":
         "{}. Build FSR 4.1.1 from your own DLL with the “Choose DLL…” button below",
-    "FSR 4.1.1 из своей DLL AMD": "FSR 4.1.1 from your own AMD DLL",
+    "FSR 4.1.x из своей DLL AMD": "FSR 4.1.x from your own AMD DLL",
     "Отменить": "Cancel",
     "Выбрать DLL…": "Choose DLL…",
     "DLL апскейлера AMD (amd_fidelityfx_upscaler_dx12.dll)": "AMD upscaler DLL (amd_fidelityfx_upscaler_dx12.dll)",
@@ -337,7 +350,6 @@ EN = {
     "С апскейлером сглаживание игры выключено: оно только мылит его вход": "With an upscaler the game's anti-aliasing is off: it only blurs the upscaler's input",
     "Собственное игры": "The game's own",
     "FXAA2_GS (игры)": "FXAA2_GS (the game's)",
-    "FSR 4.1.2 из драйвера AMD": "FSR 4.1.2 from AMD's driver",
     "Модели INT8 RDNA2 и INT8 Lite: установщик AMD Adrenalin 26.10.1+ (.exe) или amdxcffx64.dll из него. Нужна и DLL FSR 4.1.x (как для FSR 4.1.1); ~4 минуты. Модель выбирается в меню игры": "The INT8 RDNA2 and INT8 Lite models: the AMD Adrenalin 26.10.1+ installer (.exe) or amdxcffx64.dll from it. The FSR 4.1.x DLL is needed too (as for FSR 4.1.1); ~4 minutes. The model is chosen in the game's menu",
     "Драйвер AMD: установщик Adrenalin (.exe) или amdxcffx64.dll": "AMD's driver: the Adrenalin installer (.exe) or amdxcffx64.dll",
     "Ещё нужна DLL FSR 4.1.x: выберите amd_fidelityfx_upscaler_dx12.dll": "The FSR 4.1.x DLL is needed too: choose amd_fidelityfx_upscaler_dx12.dll",
@@ -460,9 +472,20 @@ EN = {
     "Золотой": "Gold",
     "Серебряный": "Silver",
     "Бронзовый": "Bronze",
+    "Качество текстур": "Texture quality",
+    "Крупные текстуры в видеопамяти": "Large textures in VRAM",
+    "Полное": "Full",
+    "Половина": "Half",
+    "Четверть": "Quarter",
+    "Половина при 3 ГБ видеопамяти и меньше": "Half with 3 GB of VRAM or less",
+    "Вдвое меньше по каждой стороне": "Half as big per side",
+    "Вчетверо меньше по каждой стороне": "A quarter per side",
 }
 
 PT_BR = {
+    "Модели FSR 4.1.2 (INT8 RDNA2, INT8 Lite)": "Modelos do FSR 4.1.2 (INT8 RDNA2, INT8 Lite)",
+    "Одна amd_fidelityfx_upscaler_dx12.dll из AMD FSR SDK 2.4 или DLL 4.1.x вместе с драйверным amdxcffx64.dll (Adrenalin 26.10.1+, или его установщик .exe); ~4 минуты. Модель выбирается в меню игры": "Só a amd_fidelityfx_upscaler_dx12.dll do AMD FSR SDK 2.4, ou uma DLL 4.1.x junto com a amdxcffx64.dll do driver (Adrenalin 26.10.1+, ou o instalador .exe); ~4 minutos. O modelo é escolhido no menu do jogo",
+    "DLL AMD FSR SDK 2.4 (amd_fidelityfx_upscaler_dx12.dll 4.1.2), установщик Adrenalin (.exe) или amdxcffx64.dll": "DLL do AMD FSR SDK 2.4 (amd_fidelityfx_upscaler_dx12.dll 4.1.2), o instalador do Adrenalin (.exe) ou amdxcffx64.dll",
     "Добавить ещё одну": "Adicionar mais uma",
     "Ярлык создан: {}": "Atalho criado: {}",
     "Не удалось создать ярлык: {}": "Não foi possível criar o atalho: {}",
@@ -526,6 +549,16 @@ PT_BR = {
     "Игра": "Jogo",
     "Папка игры (CUSA03173)": "Pasta do jogo (CUSA03173)",
     "Выбрать папку с eboot.bin": "Selecionar a pasta com eboot.bin",
+
+    "Папка обновления (необязательно)": "Pasta de atualização (opcional)",
+    "Выбрать папку обновления": "Selecionar a pasta de atualização",
+    "Вернуть автопоиск": "Voltar à detecção automática",
+    "Авто: {}": "Automático: {}",
+    "Авто: папка не найдена": "Automático: pasta não encontrada",
+    "eboot.bin найден в папке обновления": "eboot.bin encontrado na pasta de atualização",
+    "В папке обновления нет eboot.bin": "A pasta de atualização não tem eboot.bin",
+    "Папка обновления не найдена: берутся файлы игры": "Pasta de atualização não encontrada: os arquivos do jogo são usados",
+    "Папка обновления": "Pasta de atualização",
     "Открыть в файловом менеджере": "Abrir no gerenciador de arquivos",
     "Папка сохранений": "Pasta de salvamentos",
     "Выбрать папку сохранений": "Selecionar a pasta de salvamentos",
@@ -632,7 +665,7 @@ PT_BR = {
     "Ассеты для выбранного режима найдены": "Recursos encontrados para o modo selecionado",
     "{}. Соберите FSR 4.1.1 из своей DLL кнопкой «Выбрать DLL…» ниже":
         "{}. Gere o FSR 4.1.1 a partir da sua própria DLL com o botão “Escolher DLL…” abaixo",
-    "FSR 4.1.1 из своей DLL AMD": "FSR 4.1.1 da sua própria DLL da AMD",
+    "FSR 4.1.x из своей DLL AMD": "FSR 4.1.x da sua própria DLL da AMD",
     "Отменить": "Cancelar",
     "Выбрать DLL…": "Escolher DLL…",
     "DLL апскейлера AMD (amd_fidelityfx_upscaler_dx12.dll)": "DLL do upscaler da AMD (amd_fidelityfx_upscaler_dx12.dll)",
@@ -743,10 +776,107 @@ PT_BR = {
     "Слои валидации Vulkan": "Camadas de validação do Vulkan",
     "Сильно замедляет": "Muito mais lento",
     "Доп. переменные (ИМЯ=значение через пробел)": "Variáveis extras (NOME=valor, separadas por espaço)",
+    # PR #156 (AyrtonSanabio): the strings the pt_BR translation was missing
+    'Управление': 'Controles',
+    'Клавиатура': 'Teclado',
+    'Геймпад': 'Gamepad',
+    'Назначение кнопок; применяется при запуске игры': 'Atribuição dos botões; aplicada ao iniciar o jogo',
+    'Назначить': 'Atribuir',
+    'Сбросить': 'Redefinir',
+    '{} (по умолчанию)': '{} (padrão)',
+    'не назначено': 'não atribuído',
+    'Нажмите клавишу или кнопку… (Esc — отмена)': 'Pressione uma tecla ou um botão… (Esc cancela)',
+    'Крест': 'X (Cross)',
+    'Круг': 'Círculo',
+    'Квадрат': 'Quadrado',
+    'Треугольник': 'Triângulo',
+    'Крестовина влево': 'Direcional para a esquerda',
+    'Крестовина вправо': 'Direcional para a direita',
+    'Контроллер': 'Controle',
+    'Выбранный берётся, как только подключится': 'O escolhido é usado assim que for conectado',
+    'Первый подключённый': 'Primeiro conectado',
+    '{} (не подключён)': '{} (não conectado)',
+    'Монитор': 'Monitor',
+    'Пропускать выбор «по сети / вне сети»': 'Pular a escolha “jogar online / offline”',
+    'Игра сразу открывает главное меню в режиме вне сети (патч игры)': 'O jogo abre o menu principal offline de imediato (patch do jogo)',
+    'Основной': 'Principal',
+    ', основной': ', principal',
+    'Нужно обновление 1.09: укажите папку обновления в лаунчере или положите дамп обновления рядом с папкой игры как CUSA03173-UPDATE (найдена версия {})': 'É preciso a atualização 1.09: escolha a pasta dela no launcher ou coloque o dump da atualização ao lado da pasta do jogo como CUSA03173-UPDATE (versão encontrada: {})',
+    'eboot.bin не от версии 1.09: укажите папку обновления с eboot.bin 1.09 или замените eboot.bin в папке игры': 'O eboot.bin não é da 1.09: escolha a pasta de atualização com o eboot.bin 1.09 ou substitua o eboot.bin na pasta do jogo',
+    'Это не магазинное издание Bloodborne (найдено {}): нужен Bloodborne любого региона с обновлением 1.09': 'Não é uma versão de varejo do Bloodborne (encontrado: {}): é preciso o Bloodborne de qualquer região com a atualização 1.09',
+    'eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Укажите папку обновления с чистым eboot.bin 1.09 или замените этот eboot.bin': 'Este eboot.bin tem o patch de 60 fps do Lance McDonald embutido, que faz o jogo fechar no menu de gestos: escolha a pasta de atualização com um eboot.bin 1.09 limpo ou substitua este eboot.bin',
+    'eboot.bin не читается как расшифрованный исполняемый файл PS4: сделайте дамп заново': 'Não foi possível ler o eboot.bin como um executável de PS4 descriptografado: faça o dump do jogo novamente',
+    'Файлы игры повреждены при распаковке: шейдеры не распаковываются, игра зависнет на загрузке. Распакуйте игру и обновление 1.09 заново исправленным инструментом (issue #81)': 'Os arquivos do jogo foram corrompidos na extração: os shaders não são descompactados e o jogo travaria ao carregar. Extraia o jogo e a atualização 1.09 novamente com uma ferramenta corrigida (issue #81)',
+    'Bloodborne CUSA03173, версия 1.09': 'Bloodborne CUSA03173, versão 1.09',
+    'DLSS найден (нужна видеокарта NVIDIA RTX)': 'DLSS encontrado (requer uma GPU NVIDIA RTX)',
+    'Online ID — это имя учётной записи (NPID), зарегистрированное на сервере, а не адрес email': 'O Online ID é o nome da conta (NPID) que você registrou no servidor, não o seu endereço de e-mail',
+    'UPnP (открыть порт на роутере автоматически)': 'UPnP (abrir uma porta no roteador automaticamente)',
+    'Адрес WebAPI': 'Endereço da WebAPI',
+    'Адрес сервера': 'Endereço do servidor',
+    'Выключено: игра остаётся офлайн, как раньше': 'Desativado: o jogo fica offline, como antes',
+    'Выключите при Tailscale или другом VPN': 'Desative ao usar Tailscale ou outra VPN',
+    'Играть онлайн': 'Jogar online',
+    'Играть офлайн': 'Jogar offline',
+    'Игровой сервер': 'Servidor do jogo',
+    'Игровой сервер (сообщения, пятна крови, призраки)': 'Servidor do jogo (mensagens, manchas de sangue, fantasmas)',
+    'Онлайн': 'Online',
+    'Отмена': 'Cancelar',
+    'Пароль': 'Senha',
+    'Проверить': 'Testar',
+    'Проверить соединение': 'Testar a conexão',
+    'Проверка…': 'Verificando…',
+    'Сервер shadNet': 'Servidor shadNet',
+    'Сервер кооператива (колокола и призывы)': 'Servidor de co-op (sinos e invocações)',
+    'Соединение': 'Conexão',
+    'У всех в сессии должны быть одна версия игры (1.09) и один сервер. Читы меняют игру и для других игроков: выключайте их при совместной игре': 'Todos em uma sessão precisam da mesma versão do jogo (1.09) e do mesmo servidor. Cheats alteram o jogo também para os outros jogadores: desative-os ao jogar em grupo',
+    'Учётная запись': 'Conta',
+    'Учётная запись для игры онлайн указана, но «Играть онлайн» выключено': 'Há uma conta online preenchida, mas “Jogar online” está desativado',
+    'доступен': 'acessível',
+    'недоступен': 'inacessível',
+    'DLSS: библиотека NVIDIA': 'DLSS: biblioteca da NVIDIA',
+    'Выбрать файл…': 'Escolher um arquivo…',
+    'Убрать выбранную': 'Remover a escolhida',
+    'Своя: {}': 'Sua própria: {}',
+    'Из сборки: {}': 'Desta build: {}',
+    'Нет: выберите libnvidia-ngx-dlss.so.* из DLSS SDK NVIDIA ({})': 'Nenhuma: escolha a libnvidia-ngx-dlss.so.* do DLSS SDK da NVIDIA ({})',
+    'Эта сборка без моста DLSS (libbbport_dlss.so): DLSS работать не будет': 'Esta build não tem a ponte do DLSS (libbbport_dlss.so): o DLSS não vai funcionar',
+    'Библиотека DLSS NVIDIA (libnvidia-ngx-dlss.so.*)': 'Biblioteca do DLSS da NVIDIA (libnvidia-ngx-dlss.so.*)',
+    'Нужна библиотека для Linux': 'É preciso uma biblioteca para Linux',
+    '{} — библиотека DLSS для Windows; на Linux NVIDIA её не загружает. Нужна libnvidia-ngx-dlss.so.<версия> из DLSS SDK NVIDIA: {}': '{} é a biblioteca do DLSS para Windows; o driver da NVIDIA para Linux não a carrega. É preciso a libnvidia-ngx-dlss.so.<versão> do DLSS SDK da NVIDIA: {}',
+    'Не удалось прочитать файл': 'Não foi possível ler o arquivo',
+    'Это не библиотека DLSS': 'Esta não é a biblioteca do DLSS',
+    'Нужен файл libnvidia-ngx-dlss.so.<версия> из DLSS SDK NVIDIA: {}': 'É preciso a libnvidia-ngx-dlss.so.<versão> do DLSS SDK da NVIDIA: {}',
+    'Не удалось скопировать библиотеку': 'Não foi possível copiar a biblioteca',
+    'DLSS {}: готово': 'DLSS {}: pronto',
+    'Клавиатура и мышь': 'Teclado e mouse',
+    'Камера мышью': 'Câmera com o mouse',
+    'Щелчок в окне игры захватывает мышь, F1 — отпускает': 'Um clique na janela do jogo captura o mouse, F1 o libera',
+    'Чувствительность мыши': 'Sensibilidade do mouse',
+    'Инвертировать мышь по вертикали': 'Inverter o eixo Y do mouse',
+    'DLSS не найден: выберите библиотеку NVIDIA ниже (и нужна сборка с мостом DLSS). Игра включит FSR 3.1': 'DLSS não encontrado: escolha a biblioteca da NVIDIA abaixo (também é preciso uma build com a ponte do DLSS). O jogo usará o FSR 3.1',
+    '0 — без ограничения; укажите число, чтобы ограничить FPS': '0: sem limite; defina um número para limitar a taxa de quadros',
+    'Включён при 8 и более потоках процессора': 'Ativado com 8 ou mais threads de CPU',
+    'Стабильнее, но медленнее': 'Mais estável, porém mais lento',
+    'По умолчанию': 'Padrão',
+    'Сохранять журнал и статистику в файл': 'Salvar o log e as estatísticas em um arquivo',
+    'Диагностика вылетов': 'Diagnóstico de falhas',
+    'Проверяет кучу игры и записывает записи в её память; немного медленнее': 'Verifica o heap do jogo e registra as escritas na memória dele; um pouco mais lento',
+    'В папку logs в каталоге данных: для разбора рывков и вылетов': 'Na pasta logs do diretório de dados: para investigar engasgos e falhas',
+    "Качество текстур": "Qualidade das texturas",
+    "Крупные текстуры в видеопамяти": "Texturas grandes na VRAM",
+    "Полное": "Completa",
+    "Половина": "Metade",
+    "Четверть": "Um quarto",
+    "Половина при 3 ГБ видеопамяти и меньше": "Metade com 3 GB de VRAM ou menos",
+    "Вдвое меньше по каждой стороне": "Metade do tamanho por lado",
+    "Вчетверо меньше по каждой стороне": "Um quarto por lado",
 }
 
 
 ZH_CN = {
+    "Модели FSR 4.1.2 (INT8 RDNA2, INT8 Lite)": "FSR 4.1.2 模型（INT8 RDNA2、INT8 Lite）",
+    "Одна amd_fidelityfx_upscaler_dx12.dll из AMD FSR SDK 2.4 или DLL 4.1.x вместе с драйверным amdxcffx64.dll (Adrenalin 26.10.1+, или его установщик .exe); ~4 минуты. Модель выбирается в меню игры": "仅需 AMD FSR SDK 2.4 的 amd_fidelityfx_upscaler_dx12.dll，或 4.1.x DLL 加上驱动的 amdxcffx64.dll（Adrenalin 26.10.1+ 或其 .exe 安装程序）；约 4 分钟。模型在游戏菜单中选择",
+    "DLL AMD FSR SDK 2.4 (amd_fidelityfx_upscaler_dx12.dll 4.1.2), установщик Adrenalin (.exe) или amdxcffx64.dll": "AMD FSR SDK 2.4 的 DLL（amd_fidelityfx_upscaler_dx12.dll 4.1.2）、Adrenalin 安装程序（.exe）或 amdxcffx64.dll",
     "Добавить ещё одну": "再添加一个",
     "Ярлык создан: {}": "已创建快捷方式：{}",
     "Не удалось создать ярлык: {}": "无法创建快捷方式：{}",
@@ -796,6 +926,16 @@ ZH_CN = {
     "Игра": "游戏",
     "Папка игры (CUSA03173)": "游戏文件夹（CUSA03173）",
     "Выбрать папку с eboot.bin": "选择包含 eboot.bin 的文件夹",
+
+    "Папка обновления (необязательно)": "更新文件夹（可选）",
+    "Выбрать папку обновления": "选择更新文件夹",
+    "Вернуть автопоиск": "恢复自动查找",
+    "Авто: {}": "自动：{}",
+    "Авто: папка не найдена": "自动：未找到文件夹",
+    "eboot.bin найден в папке обновления": "在更新文件夹中找到 eboot.bin",
+    "В папке обновления нет eboot.bin": "更新文件夹中没有 eboot.bin",
+    "Папка обновления не найдена: берутся файлы игры": "未找到更新文件夹：使用游戏文件",
+    "Папка обновления": "更新文件夹",
     "Открыть в файловом менеджере": "在文件管理器中打开",
     "Папка сохранений": "存档文件夹",
     "Выбрать папку сохранений": "选择存档文件夹",
@@ -844,14 +984,14 @@ ZH_CN = {
         "游戏直接以离线模式进入主菜单（游戏补丁）",
     "Основной": "主显示器",
     ", основной": "，主显示器",
-    "Нужно обновление 1.09: скопируйте файлы дампа обновления 1.09 в папку игры с заменой (найдена версия {})":
-        "需要 1.09 更新：请将转储出的 1.09 更新文件复制到游戏文件夹并覆盖（当前检测到版本 {}）",
-    "eboot.bin не от версии 1.09: скопируйте eboot.bin из дампа обновления 1.09 в папку игры с заменой":
-        "eboot.bin 不是 1.09 版本：请将 1.09 更新转储中的 eboot.bin 复制到游戏文件夹并覆盖",
+    "Нужно обновление 1.09: укажите папку обновления в лаунчере или положите дамп обновления рядом с папкой игры как CUSA03173-UPDATE (найдена версия {})":
+        "需要 1.09 更新：请在启动器中选择更新文件夹，或将更新转储放在游戏文件夹旁并命名为 CUSA03173-UPDATE（当前检测到版本 {}）",
+    "eboot.bin не от версии 1.09: укажите папку обновления с eboot.bin 1.09 или замените eboot.bin в папке игры":
+        "eboot.bin 不是 1.09 版本：请选择包含 1.09 eboot.bin 的更新文件夹，或替换游戏文件夹中的 eboot.bin",
     "Это не магазинное издание Bloodborne (найдено {}): нужен Bloodborne любого региона с обновлением 1.09":
         "这不是 Bloodborne 的正式发行版（当前检测到 {}）：需要任意地区已安装 1.09 更新的 Bloodborne",
-    "eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Скопируйте чистый eboot.bin из дампа обновления 1.09 в папку игры с заменой":
-        "此 eboot.bin 内置了 Lance McDonald 的 60 FPS 补丁，会导致游戏在打开手势菜单时崩溃：请将 1.09 更新转储中干净的 eboot.bin 复制到游戏文件夹并覆盖",
+    "eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Укажите папку обновления с чистым eboot.bin 1.09 или замените этот eboot.bin":
+        "此 eboot.bin 内置了 Lance McDonald 的 60 FPS 补丁，会导致游戏在打开手势菜单时崩溃：请选择包含干净 1.09 eboot.bin 的更新文件夹，或替换此 eboot.bin",
     "eboot.bin не читается как расшифрованный исполняемый файл PS4: сделайте дамп заново":
         "无法将 eboot.bin 识别为已解密的 PS4 可执行文件：请重新转储游戏",
     "Файлы игры повреждены при распаковке: шейдеры не распаковываются, игра зависнет на загрузке. Распакуйте игру и обновление 1.09 заново исправленным инструментом (issue #81)":
@@ -944,7 +1084,7 @@ ZH_CN = {
     "Ассеты для выбранного режима найдены": "已找到所选模式对应的资源文件",
     "{}. Соберите FSR 4.1.1 из своей DLL кнопкой «Выбрать DLL…» ниже":
         "{}。请用下方的「选择 DLL…」按钮，从你自己的 DLL 构建 FSR 4.1.1",
-    "FSR 4.1.1 из своей DLL AMD": "用你自己的 AMD DLL 构建 FSR 4.1.1",
+    "FSR 4.1.x из своей DLL AMD": "用你自己的 AMD DLL 构建 FSR 4.1.x",
     "Отменить": "取消",
     "Выбрать DLL…": "选择 DLL…",
     "DLL апскейлера AMD (amd_fidelityfx_upscaler_dx12.dll)": "AMD 超分辨率 DLL（amd_fidelityfx_upscaler_dx12.dll）",
@@ -1122,10 +1262,116 @@ ZH_CN = {
     "Слои валидации Vulkan": "Vulkan 验证层",
     "Сильно замедляет": "会大幅降低速度",
     "Доп. переменные (ИМЯ=значение через пробел)": "附加环境变量（用空格分隔的 名称=值）",
+    "Качество изображения": "画质",
+    "Качество текстур": "纹理质量",
+    "Крупные текстуры в видеопамяти": "大纹理放入显存",
+    "Библиотеки AMD и NVIDIA": "AMD 和 NVIDIA 库",
+    "Свои файлы AMD и NVIDIA: порт их не распространяет": "使用您自己的 AMD 和 NVIDIA 文件：本移植版不提供这些文件",
+    "Задержка и конвейер": "延迟与渲染管线",
+    "FSR 1 (для слабых видеокарт)": "FSR 1（适用于低性能显卡）",
+    "Сервер BBSC: бесшовный кооператив, колокола и призывы; аккаунт создаётся на сайте":
+        "BBSC 服务器：无缝联机合作、铃铛和召唤；账号需在网站上创建",
+    "Пул": "池",
+    "С кем играть: у всех в сессии должен быть один пул": "与谁一起玩：同一会话中的所有玩家必须使用同一个池",
+    "Бесшовный кооператив BBSC; нужен сервер Seamless Hunt или свой":
+        "BBSC 无缝联机合作；需要 Seamless Hunt 的服务器或自建服务器",
+    "Клиент shadNet из shadPS4 0.20: колокола и призывы через сервер shadNet":
+        "来自 shadPS4 0.20 的 shadNet 客户端：铃铛和召唤通过 shadNet 服务器进行",
+    "Кооператив с игроками bbhost через The Hunter's Dream; вход через Discord":
+        "通过 The Hunter's Dream 与 bbhost 玩家联机合作；使用 Discord 登录",
+    "Вход через Discord, как в bbhost: на сайте нужно подтвердить код. Пароль не нужен, токен хранится на этом компьютере вместе с настройками лаунчера":
+        "与 bbhost 一样使用 Discord 登录：需要在网站上确认验证码。无需密码，令牌与启动器设置一起保存在这台电脑上",
+    "В этой сборке нет модуля для этого пула (libbbnet20.so)": "此版本没有该池所需的模块（libbbnet20.so）",
+    "Вы вошли как {}": "已登录为 {}",
+    "Выйти": "退出登录",
+    "Вход не выполнен": "未登录",
+    "Нужен аккаунт Discord, привязанный к The Hunter's Dream":
+        "需要已绑定 The Hunter's Dream 的 Discord 账号",
+    "Войти через Discord": "使用 Discord 登录",
+    "Открыть страницу": "打开网页",
+    "Код входа: {}": "登录码：{}",
+    "На странице {}: 1) нажмите «Sign in with Discord to link» и войдите; 2) вернувшись на страницу, введите код в поле кода (не в «Sign in with a code from the game»). Код скопирован в буфер":
+        "在页面 {} 上：1) 点击“Sign in with Discord to link”并登录；2) 返回页面后，在验证码输入框中输入登录码（不是“Sign in with a code from the game”）。登录码已复制到剪贴板",
+    "Введите код {} на странице входа": "请在登录页面输入验证码 {}",
+    "Сервис кооператива": "联机合作服务",
+    "play.seamlesshunt.com:31313 — сервер Seamless Hunt (BBSC). Публичный сервер shadPS4 принимает только сборки shadPS4. Для частного сервера укажите host:port от его владельца. WebAPI: оставьте пустым, тогда берётся адрес сервера с портом 31315":
+        "play.seamlesshunt.com:31313 是 Seamless Hunt（BBSC）的服务器。shadPS4 的公共服务器只接受 shadPS4 的构建版本。使用私人服务器时，请填写其所有者提供的 host:port。WebAPI：留空则使用服务器地址和端口 31315",
+    "Бесшовный кооператив (BBSC)": "无缝联机合作（BBSC）",
+    "Сессия переживает смерти, лампы, смену локаций и боссов; до 5 охотников. Нужен сервер с игровым сервером BBSC, у всех игроков включено":
+        "会话在死亡、提灯、切换区域和首领战之后仍会保留；最多 5 名猎人。需要运行 BBSC 游戏服务器的服务器，且所有玩家都要开启此选项",
+    "Пока включено, колокола игры заменены колоколами BBSC; после выключения прежние вернутся при следующей загрузке персонажа (сохранение копируется в save-backups)":
+        "开启期间，游戏原有的铃铛会被 BBSC 的铃铛替换；关闭后，下次载入角色时会恢复原有铃铛（存档会备份到 save-backups）",
+    "Имя учётной записи shadNet, не email. Зарегистрируйтесь на seamlesshunt.com или спросите владельца частного сервера. Пароль хранится на этом компьютере вместе с настройками лаунчера":
+        "shadNet 账号名，不是邮箱。请在 seamlesshunt.com 注册，或向私人服务器的所有者询问。密码与启动器设置一起保存在这台电脑上",
+    "Сообщения, пятна крови и призраки приходят с игрового сервера; колокола и призывы идут через сервер shadNet. По умолчанию оба — Seamless Hunt (сервер BBSC). Игра по сети совместима с версией для Windows: нужны версия игры 1.09 и тот же сервер":
+        "留言、血迹和幻影来自游戏服务器；铃铛和召唤通过 shadNet 服务器进行。默认两者都使用 Seamless Hunt（BBSC 的服务器）。联机可与 Windows 版互通：所有人都需要游戏版本 1.09 和同一台服务器",
+    "Поток игры ждёт драйвер перед каждым кадром, чтобы кадры не копились перед видеокартой: меньше задержка ввода. NVIDIA: Reflex, драйвер 550 и новее; AMD и Intel: Anti-Lag 2 (Boost — то же, что «Включена»). С генерацией кадров DLSS всегда не ниже «Включена»":
+        "游戏线程在每帧之前等待驱动，避免帧在显卡前排队堆积：输入延迟更低。NVIDIA：Reflex，驱动 550 或更新版本；AMD 和 Intel：Anti-Lag 2（Boost 与“开启”相同）。使用 DLSS 帧生成时始终至少为“开启”",
+    "И без апскейлера: поверх сглаживания игры или FXAA": "不使用超分辨率时也可用：叠加在游戏自带抗锯齿或 FXAA 之上",
+    "Сглаживание": "抗锯齿",
+    "Авто (игры без апскейлера)": "自动（未使用超分辨率时用游戏自带的）",
+    "С апскейлером сглаживание игры выключено: оно только мылит его вход":
+        "使用超分辨率时游戏自带的抗锯齿会关闭：它只会让超分辨率的输入画面变模糊",
+    "Собственное игры": "游戏自带",
+    "FXAA2_GS (игры)": "FXAA2_GS（游戏自带）",
+    "FSR 4.1.2 из драйвера AMD": "来自 AMD 驱动的 FSR 4.1.2",
+    "Модели INT8 RDNA2 и INT8 Lite: установщик AMD Adrenalin 26.10.1+ (.exe) или amdxcffx64.dll из него. Нужна и DLL FSR 4.1.x (как для FSR 4.1.1); ~4 минуты. Модель выбирается в меню игры":
+        "INT8 RDNA2 和 INT8 Lite 模型：AMD Adrenalin 26.10.1+ 安装程序（.exe）或其中的 amdxcffx64.dll。同时还需要 FSR 4.1.x 的 DLL（与 FSR 4.1.1 相同）；约 4 分钟。模型在游戏菜单中选择",
+    "Драйвер AMD: установщик Adrenalin (.exe) или amdxcffx64.dll":
+        "AMD 驱动：Adrenalin 安装程序（.exe）或 amdxcffx64.dll",
+    "Ещё нужна DLL FSR 4.1.x: выберите amd_fidelityfx_upscaler_dx12.dll":
+        "还需要 FSR 4.1.x 的 DLL：请选择 amd_fidelityfx_upscaler_dx12.dll",
+    "SMAA (без апскейлера)": "SMAA（不使用超分辨率时）",
+    "Применяется сразу; с апскейлером не работает": "立即生效；使用超分辨率时无效",
+    "Применяется сразу": "立即生效",
+    "Выкл": "关",
+    "Авто (монитор)": "自动（显示器）",
+    "FSR 3.1 (экспериментально)": "FSR 3.1（实验性）",
+    "Кадры между кадрами игры. FSR 3.1 — на любой видеокарте, пока экспериментально (возможны артефакты по краям). DLSS: нужны мост DLSS, libnvidia-ngx-dlssg.so от NVIDIA (выбирается выше, как библиотека DLSS) и GeForce RTX 40 или новее; 3x и 4x — RTX 50":
+        "在游戏原有帧之间插入额外帧。FSR 3.1：适用于任何显卡，目前仍为实验性（边缘可能出现伪影）。DLSS：需要 DLSS 桥接、NVIDIA 的 libnvidia-ngx-dlssg.so（与 DLSS 库一样在上方选择）以及 GeForce RTX 40 或更新的显卡；3x 和 4x 需要 RTX 50",
+    "Генерация кадров: своя {}": "帧生成：自选 {}",
+    "Генерация кадров: из сборки {}": "帧生成：来自此版本 {}",
+    "Генерация кадров: нет libnvidia-ngx-dlssg.so.* (выберите её так же; DLSS SDK 310.7 или новее)":
+        "帧生成：没有 libnvidia-ngx-dlssg.so.*（请用同样的方式选择；需要 DLSS SDK 310.7 或更新版本）",
+    "Библиотека DLSS NVIDIA (libnvidia-ngx-dlss.so.*, libnvidia-ngx-dlssg.so.*)":
+        "NVIDIA DLSS 库（libnvidia-ngx-dlss.so.*、libnvidia-ngx-dlssg.so.*）",
+    "Нужен файл libnvidia-ngx-dlss.so.<версия> (DLSS) или libnvidia-ngx-dlssg.so.<версия> (генерация кадров) из DLSS SDK NVIDIA: {}":
+        "需要 NVIDIA DLSS SDK 中的 libnvidia-ngx-dlss.so.<版本>（DLSS）或 libnvidia-ngx-dlssg.so.<版本>（帧生成）：{}",
+    "Свечение (Bloom)": "泛光（Bloom）",
+    "Трофеи": "奖杯",
+    "Трофеи, полученные в этой папке сохранений. Названия, описания и значки игра берёт из своего пакета трофеев: для этого нужен ключ трофеев — тот же, что просит shadPS4.":
+        "在此存档文件夹中获得的奖杯。游戏从自己的奖杯包中读取名称、描述和图标：这需要奖杯密钥，与 shadPS4 所要求的相同。",
+    "Ключ трофеев": "奖杯密钥",
+    "Ключ (32 шестнадцатеричные цифры)": "密钥（32 位十六进制数字）",
+    "Прогресс": "进度",
+    "Трофеев пока нет": "还没有奖杯",
+    "Они появятся здесь после первого полученного в игре трофея.": "游戏授予第一个奖杯后会显示在这里。",
+    "Получено {} из {}": "已获得 {}/{}",
+    "Получено: {}": "获得时间：{}",
+    "Названия неизвестны": "名称未知",
+    "Укажите ключ трофеев выше и запустите игру: она расшифрует названия и значки.":
+        "在上方输入奖杯密钥并启动游戏：它会解密名称和图标。",
+    "Трофей №{}": "奖杯 #{}",
+    "Скрытый трофей": "隐藏奖杯",
+    "Откроется, когда будет получен": "获得后显示",
+    "Получен": "已获得",
+    "Платиновый": "白金",
+    "Золотой": "金",
+    "Серебряный": "银",
+    "Бронзовый": "铜",
+    "Полное": "完整",
+    "Половина": "一半",
+    "Четверть": "四分之一",
+    "Половина при 3 ГБ видеопамяти и меньше": "显存 3 GB 及以下时为一半",
+    "Вдвое меньше по каждой стороне": "每边缩小一半",
+    "Вчетверо меньше по каждой стороне": "每边缩小到四分之一",
 }
 
 # New French Translation by @Sarxzer
 FR_FR = {
+    "Модели FSR 4.1.2 (INT8 RDNA2, INT8 Lite)": "Modèles de FSR 4.1.2 (INT8 RDNA2, INT8 Lite)",
+    "Одна amd_fidelityfx_upscaler_dx12.dll из AMD FSR SDK 2.4 или DLL 4.1.x вместе с драйверным amdxcffx64.dll (Adrenalin 26.10.1+, или его установщик .exe); ~4 минуты. Модель выбирается в меню игры": "La seule amd_fidelityfx_upscaler_dx12.dll de l'AMD FSR SDK 2.4, ou une DLL 4.1.x avec l'amdxcffx64.dll du pilote (Adrenalin 26.10.1+, ou son installateur .exe) ; ~4 minutes. Le modèle se choisit dans le menu du jeu",
+    "DLL AMD FSR SDK 2.4 (amd_fidelityfx_upscaler_dx12.dll 4.1.2), установщик Adrenalin (.exe) или amdxcffx64.dll": "La DLL de l'AMD FSR SDK 2.4 (amd_fidelityfx_upscaler_dx12.dll 4.1.2), l'installateur Adrenalin (.exe) ou amdxcffx64.dll",
     # Fenêtre, pages, boutons
     "Запустить": "Jouer",
     "Остановить": "Arrêter",
@@ -1148,6 +1394,16 @@ FR_FR = {
     "Игра": "Jeu",
     "Папка игры (CUSA03173)": "Dossier du jeu (CUSA03173)",
     "Выбрать папку с eboot.bin": "Choisir le dossier contenant eboot.bin",
+
+    "Папка обновления (необязательно)": "Dossier de mise à jour (facultatif)",
+    "Выбрать папку обновления": "Choisir le dossier de mise à jour",
+    "Вернуть автопоиск": "Revenir à la détection automatique",
+    "Авто: {}": "Auto : {}",
+    "Авто: папка не найдена": "Auto : dossier introuvable",
+    "eboot.bin найден в папке обновления": "eboot.bin trouvé dans le dossier de mise à jour",
+    "В папке обновления нет eboot.bin": "Le dossier de mise à jour n'a pas d'eboot.bin",
+    "Папка обновления не найдена: берутся файлы игры": "Dossier de mise à jour introuvable : les fichiers du jeu sont utilisés",
+    "Папка обновления": "Dossier de mise à jour",
     "Открыть в файловом менеджере": "Ouvrir dans le gestionnaire de fichiers",
     "Папка сохранений": "Dossier des sauvegardes",
     "Выбрать папку сохранений": "Choisir le dossier des sauvegardes",
@@ -1196,14 +1452,14 @@ FR_FR = {
         "Le jeu ouvre directement le menu principal en mode hors ligne (patch du jeu)",
     "Основной": "Principal",
     ", основной": ", principal",
-    "Нужно обновление 1.09: скопируйте файлы дампа обновления 1.09 в папку игры с заменой (найдена версия {})":
-        "La mise à jour 1.09 est nécessaire : copiez les fichiers du dump de la mise à jour 1.09 dans le dossier du jeu en remplaçant les fichiers existants (version trouvée : {})",
-    "eboot.bin не от версии 1.09: скопируйте eboot.bin из дампа обновления 1.09 в папку игры с заменой":
-        "Ce eboot.bin ne provient pas de la version 1.09 : copiez le eboot.bin du dump de la mise à jour 1.09 dans le dossier du jeu en le remplaçant",
+    "Нужно обновление 1.09: укажите папку обновления в лаунчере или положите дамп обновления рядом с папкой игры как CUSA03173-UPDATE (найдена версия {})":
+        "La mise à jour 1.09 est nécessaire : choisissez son dossier dans le lanceur, ou placez le dump de la mise à jour à côté du dossier du jeu sous le nom CUSA03173-UPDATE (version trouvée : {})",
+    "eboot.bin не от версии 1.09: укажите папку обновления с eboot.bin 1.09 или замените eboot.bin в папке игры":
+        "Ce eboot.bin ne provient pas de la version 1.09 : choisissez le dossier de mise à jour contenant l'eboot.bin 1.09, ou remplacez l'eboot.bin dans le dossier du jeu",
     "Это не магазинное издание Bloodborne (найдено {}): нужен Bloodborne любого региона с обновлением 1.09":
         "Ce n'est pas une édition commerciale de Bloodborne (trouvé : {}) : il faut Bloodborne de n'importe quelle région avec la mise à jour 1.09",
-    "eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Скопируйте чистый eboot.bin из дампа обновления 1.09 в папку игры с заменой":
-        "Ce eboot.bin contient le patch 60 FPS de Lance McDonald intégré, ce qui fait planter le jeu dans le menu des gestes : copiez un eboot.bin propre du dump de la mise à jour 1.09 dans le dossier du jeu en le remplaçant",
+    "eboot.bin с вшитым патчем 60 FPS от Lance McDonald: из-за него игра падает в меню жестов. Укажите папку обновления с чистым eboot.bin 1.09 или замените этот eboot.bin":
+        "Ce eboot.bin contient le patch 60 FPS de Lance McDonald intégré, ce qui fait planter le jeu dans le menu des gestes : choisissez le dossier de mise à jour avec un eboot.bin 1.09 propre, ou remplacez cet eboot.bin",
     "eboot.bin не читается как расшифрованный исполняемый файл PS4: сделайте дамп заново":
         "Ce eboot.bin ne peut pas être lu comme un exécutable PS4 déchiffré : refaites le dump du jeu",
     "Файлы игры повреждены при распаковке: шейдеры не распаковываются, игра зависнет на загрузке. Распакуйте игру и обновление 1.09 заново исправленным инструментом (issue #81)":
@@ -1293,7 +1549,7 @@ FR_FR = {
     "Ассеты для выбранного режима найдены": "Ressources du mode choisi trouvées",
     "{}. Соберите FSR 4.1.1 из своей DLL кнопкой «Выбрать DLL…» ниже":
         "{}. Construisez FSR 4.1.1 à partir de votre propre DLL avec le bouton « Choisir la DLL… » ci-dessous",
-    "FSR 4.1.1 из своей DLL AMD": "FSR 4.1.1 à partir de votre propre DLL AMD",
+    "FSR 4.1.x из своей DLL AMD": "FSR 4.1.x à partir de votre propre DLL AMD",
     "Отменить": "Annuler",
     "Выбрать DLL…": "Choisir la DLL…",
     "DLL апскейлера AMD (amd_fidelityfx_upscaler_dx12.dll)": "DLL de l'upscaler AMD (amd_fidelityfx_upscaler_dx12.dll)",
@@ -1486,6 +1742,14 @@ FR_FR = {
     "Слои валидации Vulkan": "Couches de validation Vulkan",
     "Сильно замедляет": "Ralentit beaucoup",
     "Доп. переменные (ИМЯ=значение через пробел)": "Variables supplémentaires (NOM=valeur, séparées par des espaces)",
+    "Качество текстур": "Qualité des textures",
+    "Крупные текстуры в видеопамяти": "Les grandes textures en VRAM",
+    "Полное": "Pleine",
+    "Половина": "Moitié",
+    "Четверть": "Quart",
+    "Половина при 3 ГБ видеопамяти и меньше": "La moitié avec 3 Go de VRAM ou moins",
+    "Вдвое меньше по каждой стороне": "Deux fois plus petites par côté",
+    "Вчетверо меньше по каждой стороне": "Un quart par côté",
 }
 
 

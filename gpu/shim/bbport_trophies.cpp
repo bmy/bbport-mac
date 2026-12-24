@@ -174,10 +174,17 @@ void Save() {
     }
 }
 
-void SetUp(const char* sce_sys, const char* user_dir) {
+void SetUp(const char* sce_sys,const char* sce_sys_game,const char* user_dir) {
     set_up = true;
-    const fs::path sys = sce_sys ? sce_sys : "";
-    const auto np_comm_id = BbTrophy::NpCommId(ReadFile(sys / "npbind.dat"));
+    const fs::path update = sce_sys ? sce_sys : "";
+    const fs::path game = sce_sys_game ? sce_sys_game : "";
+    /* The update's file first, else the game's: an update folder may hold only param.sfo. */
+    const auto source = [&](const char* name) -> fs::path {
+        const fs::path updated = update.empty() ? fs::path{} : update / name;
+        if (!updated.empty() && fs::exists(updated)) return updated;
+        return game.empty() ? fs::path{} : game / name;
+    };
+    const auto np_comm_id = BbTrophy::NpCommId(ReadFile(source("npbind.dat")));
     folder = fs::path(user_dir ? user_dir : "user") / "trophy" / np_comm_id.value_or("unknown");
     std::error_code ec;
     fs::create_directories(folder, ec);
@@ -190,9 +197,9 @@ void SetUp(const char* sce_sys, const char* user_dir) {
         }
     }
     if (!fs::exists(folder / "TROP.XML") && np_comm_id) {
-        fs::path trp = sys / "trophy" / "trophy00.trp";
-        if (!fs::exists(trp)) {
-            trp = sys / "trophy00.trp";
+        fs::path trp = source("trophy/trophy00.trp");
+        if (trp.empty() || !fs::exists(trp)) {
+            trp = source("trophy00.trp");
         }
         const auto key = TrophyKey();
 #if BB_TROPHY_DECRYPT
@@ -219,12 +226,12 @@ void SetUp(const char* sce_sys, const char* user_dir) {
 
 } // namespace
 
-/// The runtime's sceNpTrophyRegisterContext: the game's sce_sys folder (host path) and the user
-/// folder. Once.
-extern "C" void bbgpu_trophy_setup(const char* sce_sys, const char* user_dir) {
+/// The runtime's sceNpTrophyRegisterContext: the update's and the game's sce_sys folders (host
+/// paths, issue #397) and the user folder. Once.
+extern "C" void bbgpu_trophy_setup(const char* sce_sys,const char* sce_sys_game,const char* user_dir) {
     std::scoped_lock lock{trophy_mutex};
     if (!set_up) {
-        SetUp(sce_sys, user_dir);
+        SetUp(sce_sys, sce_sys_game, user_dir);
     }
 }
 
@@ -233,7 +240,7 @@ extern "C" void bbgpu_trophy_setup(const char* sce_sys, const char* user_dir) {
 extern "C" int bbgpu_trophy_unlock(int id) {
     std::scoped_lock lock{trophy_mutex};
     if (!set_up) {
-        SetUp(nullptr, nullptr);
+        SetUp(nullptr, nullptr, nullptr);
     }
     const auto announce = BbTrophy::Unlock(trophies, unlocked, id);
     if (announce.empty()) {

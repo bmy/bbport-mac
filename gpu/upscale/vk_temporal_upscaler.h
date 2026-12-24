@@ -93,8 +93,8 @@ public:
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
     bool RasterScaling() const;
-    /// bbport: LOD bias for scene materials, log2(render / output) while a reduced scene is
-    /// upscaled (0 at native size, for TAA and without an upscaler).
+    /// bbport: LOD bias for scene materials: log2(render / output) - 1 for FSR (AMD's guides,
+    /// Native AA included), log2(render / output) for DLSS; 0 for TAA, spatial and no upscaler.
     [[nodiscard]] float SceneMipBias() const;
     /// bbport: the state RedirectColor/RedirectDepth/RasterScaling depend on, for memoizing a
     /// draw's render state (Rasterizer::BeginRendering).

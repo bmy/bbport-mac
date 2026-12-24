@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_effect_flags.h"
+#include "bbport_clear_format.h"
 
 #include <array>
 #include <cassert>
@@ -30,4 +31,31 @@ int main() {
     assert(!BbEffectFlags::SsaoEnabled(context, true));
     assert(!BbEffectFlags::SsaoEnabled(std::span(context).first(0x1288), true));
     std::puts("effect-flags: SSAO context capability and target selection OK");
+
+    // The compute clear's replacement (Rasterizer::IsComputeImageClear): only on an image created
+    // in the format the shader writes; the experiment bit replaces on any image again.
+    {
+        enum class Format : int {
+            Undefined = 0,
+            R8G8B8A8Unorm = 37,
+            R8G8B8A8Srgb = 43,
+            R32Sfloat = 100,
+        };
+        using BbClearFormat::Verdict;
+        const auto decide = [](Format requested, Format created, bool allow) {
+            return BbClearFormat::Decide(requested, created, allow);
+        };
+        assert(decide(Format::R8G8B8A8Unorm, Format::R32Sfloat, false) == Verdict::Mismatch);
+        assert(decide(Format::R32Sfloat, Format::R8G8B8A8Unorm, false) == Verdict::Mismatch);
+        assert(decide(Format::R8G8B8A8Unorm, Format::R8G8B8A8Srgb, false) == Verdict::Mismatch);
+        assert(decide(Format::R8G8B8A8Unorm, Format::R8G8B8A8Unorm, false) == Verdict::Replace);
+        assert(decide(Format::R8G8B8A8Unorm, Format::R8G8B8A8Unorm, true) == Verdict::Replace);
+        assert(decide(Format::R32Sfloat, Format::R32Sfloat, false) == Verdict::Replace);
+        assert(decide(Format::Undefined, Format::R32Sfloat, false) == Verdict::Unmapped);
+        assert(decide(Format::Undefined, Format::Undefined, false) == Verdict::Unmapped);
+        assert(decide(Format::R8G8B8A8Unorm, Format::R32Sfloat, true) ==
+               Verdict::ReplaceMismatch);
+        assert(decide(Format::Undefined, Format::R32Sfloat, true) == Verdict::ReplaceMismatch);
+        std::puts("effect-flags: compute-clear format decision OK");
+    }
 }

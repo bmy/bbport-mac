@@ -28,6 +28,7 @@
 #include "cp/command_processor.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
+#include "buffers/vram_pressure.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "vulkan/instance.h"
@@ -260,6 +261,17 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     bda_pagetable_buffer = std::make_unique<Buffer>(
         instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+
+    // Based on GoncaloLobo0/bloodborne_pc_win@568c68b8 by Lobastico000: the guest's memory sits
+    // at 0x10'0000'0000 (runtime_memory.c USER_MIN) and spans the arena pages at 0x10 and 0x11.
+    // Their 8 GiB arena is made here, while the GPU address space is fresh; made when a buffer
+    // first straddled the pages, it replaced both one-page arenas mid-game, and a driver once
+    // refused that reservation (ErrorOutOfDeviceMemory). The layer's memory module has no sparse
+    // arena for guest memory, so this is only for the arena model.
+    if (!LayerMode()) {
+        constexpr VAddr GuestBase = 0x10'0000'0000ull;
+        GetArena(GuestBase >> block_shift, (GuestBase + ARENA_PAGE_SIZE) >> block_shift);
+    }
 }
 
 BufferCache::~BufferCache() = default;
@@ -401,6 +413,12 @@ void PrintBufferStats() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u32 size,
                                                             bool is_written, bool is_texel_buffer) {
+    // Based on SrShadowy/bloodborne_pc@d390bb2 by SrShadowy: a zero-size binding would wrap
+    // device_addr + size - 1 and index the arena pages out of bounds. Nothing is read or written;
+    // the stream buffer is the harmless empty binding.
+    if (size == 0) {
+        return {&stream_buffer, 0};
+    }
     BB_SECTION(ObtainBuffer);
     const bool stats = BufferStatsEnabled();
     if (stats) {
@@ -500,6 +518,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
         const u64 first_block = device_addr >> block_shift;
         const u64 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
+        if (!arena) {
+            // GetArena refuses a binding over more than two 4 GiB pages (d390bb2): keep the
+            // draw alive through the stream buffer instead of dereferencing null.
+            return {&stream_buffer, 0};
+        }
         // GPU-written buffers: in place with write tracking (CPU reads of them stay coherent, as
         // before). Without it the GPU is a writer we hear of, like the loaders: VRAM wherever whole
         // blocks are known data, as a default heap. The CPU does not read what the GPU wrote there
@@ -582,6 +605,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferImpl(VAddr device_addr, u
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
+    if (!arena) {
+        return {&stream_buffer, 0}; // d390bb2: no arena for an impossible span
+    }
     EnsureResident(arena, first_block, last_block);
     BB_SECTION(ObtainVram);
     if (!is_written) {
@@ -650,6 +676,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
+    if (!arena) {
+        return std::nullopt; // d390bb2: no arena for an impossible span
+    }
     EnsureResident(arena, first_block, last_block);
     if (!IsInPlace(device_addr, size)) {
         return std::nullopt;
@@ -659,6 +688,11 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
+    // Based on SrShadowy/bloodborne_pc@d390bb2 by SrShadowy: a zero-size image binding would
+    // wrap the range and index the arena pages out of bounds; give it the empty stream binding.
+    if (size == 0) {
+        return {&stream_buffer, 0};
+    }
     // bbport: texture data is read by the GPU from the game's memory itself:
     // through the arena where it is bound in place, else (BB_CHUNK_TEXTURES) from its guest
     // memory chunk.
@@ -678,10 +712,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
         const u64 first_block = device_addr >> block_shift;
         const u64 last_block = (device_addr + size - 1) >> block_shift;
         if (InPlaceTextures()) {
-            EnsureResident(GetArena(first_block, last_block), first_block, last_block, true);
+            if (const auto* arena = GetArena(first_block, last_block)) {
+                EnsureResident(arena, first_block, last_block, true);
+            }
         }
         if (IsInPlace(device_addr, size)) {
             const auto* arena = GetArena(first_block, last_block);
+            if (!arena) {
+                return {&stream_buffer, 0}; // d390bb2: no arena for an impossible span
+            }
             TraceBinding(device_addr, size, false, 5);
             return {arena, arena->Offset(device_addr)};
         }
@@ -794,10 +833,33 @@ void BufferCache::SynchronizeDmaBuffers() {
 }
 
 const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+    // Based on SrShadowy/bloodborne_pc@d390bb2 by SrShadowy: a malformed binding (size 0 used to
+    // wrap, an address past the table) must not index address_space out of bounds; the callers
+    // fall back instead.
+    if (first_block > last_block) {
+        return nullptr;
+    }
     // Arenas cover whole 4 GiB pages of the address space; a binding lies in at most two pages.
     const u64 first_page = first_block >> blocks_per_arena_page_shift;
     const u64 last_page = last_block >> blocks_per_arena_page_shift;
-    ASSERT_MSG(last_page - first_page <= 1, "a binding over more than two arena pages");
+    if (first_page >= NUM_ARENA_PAGES || last_page >= NUM_ARENA_PAGES) {
+        static std::atomic<u64> reported{0};
+        const u64 n = reported.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || n % 1024 == 0) {
+            LOG_ERROR(Render, "GetArena page out of bounds: {}..{} ({} pages), binding skipped",
+                      first_page, last_page, NUM_ARENA_PAGES);
+        }
+        return nullptr;
+    }
+    if (last_page - first_page > 1) {
+        static std::atomic<u64> reported{0};
+        const u64 n = reported.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || n % 1024 == 0) {
+            LOG_ERROR(Render, "GetArena spans {} pages ({}..{}), binding skipped",
+                      last_page - first_page + 1, first_page, last_page);
+        }
+        return nullptr;
+    }
     const Buffer* first = address_space[first_page];
     const Buffer* last = address_space[last_page];
     if (first == last) {
@@ -840,7 +902,9 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     });
     const auto assign = [&](u64 page, u64 bytes) {
         for (u64 i = 0; i < (bytes >> ARENA_PAGE_BITS); ++i) {
-            address_space[page + i] = merged;
+            if (page + i < NUM_ARENA_PAGES) {
+                address_space[page + i] = merged;
+            }
         }
     };
     assign(base >> ARENA_PAGE_BITS, first_size);
@@ -938,6 +1002,10 @@ bool BufferCache::VramPromotionsPaused() {
     // most once a second (the query goes to the driver).
     if (!instance.CanReportMemoryUsage()) {
         return false;
+    }
+    // An allocation out of VRAM: no new copies for a few seconds while the caches make room.
+    if (VramPressure::RecentlyExhausted()) {
+        return true;
     }
     static const u64 percent = [] {
         const char* v = bb_env("BB_VRAM_PROMOTE_PERCENT");

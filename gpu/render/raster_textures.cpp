@@ -16,6 +16,20 @@
 
 namespace Vulkan {
 
+namespace {
+
+/// BB_SHADER_V2=verify2: remember the real image/view/layout of every sampled descriptor, for
+/// the first differing draw's dump. Off in every other mode.
+bool Verify2RecordViews() {
+    static const bool on = [] {
+        const char* mode = bb_env("BB_SHADER_V2");
+        return mode != nullptr && std::strcmp(mode, "verify2") == 0;
+    }();
+    return on;
+}
+
+} // namespace
+
 Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const Gcn::Image& sharp,
                                                                    const Shader::ImageResource& res,
                                                                    u64 hash) {
@@ -65,12 +79,12 @@ bool Rasterizer::OverlapsTarget(VideoCore::ImageId image_id,
                target.base.layer < range.base.layer + range.extent.layers;
     };
     // (Slots past this draw's targets may be stale: at worst a loop is assumed.)
-    for (const auto& [id, desc] : cb_descs) {
+    for (const auto& [id, desc] : draw_bindings.cb_descs) {
         if (id == image_id && overlaps(desc.view_info.range)) {
             return true;
         }
     }
-    return db_desc.first == image_id && overlaps(db_desc.second.view_info.range);
+    return draw_bindings.db_desc.first == image_id && overlaps(draw_bindings.db_desc.second.view_info.range);
 }
 
 bool Rasterizer::TransitSampled(VideoCore::Image& image,
@@ -113,7 +127,7 @@ bool Rasterizer::TransitSampled(VideoCore::Image& image,
 void Rasterizer::NoteDisplayLut(const Shader::Info& stage, u32 first_image_idx) {
     constexpr u64 DisplayLutShader = 0x38d65b32;
     if (stage.pgm_hash != DisplayLutShader || stage.images.size() != 2 ||
-        stage.samplers.size() != 1 || image_infos.size() < first_image_idx + 3) {
+        stage.samplers.size() != 1 || draw_bindings.image_infos.size() < first_image_idx + 3) {
         return;
     }
     static bool told = false;
@@ -126,9 +140,9 @@ void Rasterizer::NoteDisplayLut(const Shader::Info& stage, u32 first_image_idx) 
                     u32(t.GetDataFmt()), u32(t.GetNumberFmt()), int(stage.images[1].is_array));
     }
     if (auto* generation = upscaler->GetFrameGeneration()) {
-        generation->NoteDisplayLut(image_infos[first_image_idx + 1].imageView,
-                                   image_infos[first_image_idx + 2].sampler,
-                                   image_infos[first_image_idx + 1].imageLayout);
+        generation->NoteDisplayLut(draw_bindings.image_infos[first_image_idx + 1].imageView,
+                                   draw_bindings.image_infos[first_image_idx + 2].sampler,
+                                   draw_bindings.image_infos[first_image_idx + 1].imageLayout);
     }
 }
 
@@ -136,7 +150,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
     BB_SECTION(BindTextures);
-    const u32 first_image_idx = image_infos.size();
+    const u32 first_image_idx = draw_bindings.image_infos.size();
     // The T#s and their description hashes: from the prepared draw, else read here once. The
     // texture set memo needs the hashes (98 % of the PC's sets came from it); without draw
     // preparation workers (Steam Deck, 4-thread CPUs) every draw bound each texture anew.
@@ -158,19 +172,19 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     if (!on_helper && BindTexturesFromSet(stage, hashes, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
-            set_writes[write_index++] = vk::WriteDescriptorSet{
+            draw_bindings.set_writes[write_index++] = vk::WriteDescriptorSet{
                 .dstBinding = binding.unified++,
                 .descriptorCount = 1,
                 .descriptorType = vk::DescriptorType::eSampledImage,
-                .pImageInfo = &image_infos[first_image_idx + i],
+                .pImageInfo = &draw_bindings.image_infos[first_image_idx + i],
             };
         }
         BindSamplers(stage, prepared, binding, write_index);
         NoteDisplayLut(stage, first_image_idx);
         return;
     }
-    image_bindings.clear();
-    image_binding_entries.clear();
+    draw_bindings.image_bindings.clear();
+    draw_bindings.image_binding_entries.clear();
     image_desc_overflow.clear();
     image_desc_storage.clear();
     ++bind_epoch;
@@ -189,8 +203,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                 !on_helper && scene_targets->Reduced();
     // An invalid T# binds a null descriptor.
     const auto bind_null = [&] {
-        image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
-        image_binding_entries.push_back(nullptr);
+        draw_bindings.image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
+        draw_bindings.image_binding_entries.push_back(nullptr);
         binding_proxy_ok.push_back(false);
         image_descriptor_array_sizes.push_back(1);
     };
@@ -269,16 +283,16 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
                 desc_entry.pinned = bind_epoch;
                 auto& [image_id, _] =
-                    image_bindings.emplace_back(desc_entry.found_id, &desc_entry.found_desc);
-                image_binding_entries.push_back(&desc_entry);
+                    draw_bindings.image_bindings.emplace_back(desc_entry.found_id, &desc_entry.found_desc);
+                draw_bindings.image_binding_entries.push_back(&desc_entry);
                 binding_proxy_ok.push_back(proxy_candidate);
                 texture_cache.MarkFound(image_id);
                 mark_bound(image_id);
                 continue;
             }
             auto& desc = image_desc_storage.emplace_back(desc_entry.desc);
-            auto& [image_id, _] = image_bindings.emplace_back(VideoCore::ImageId{}, &desc);
-            image_binding_entries.push_back(nullptr);
+            auto& [image_id, _] = draw_bindings.image_bindings.emplace_back(VideoCore::ImageId{}, &desc);
+            draw_bindings.image_binding_entries.push_back(nullptr);
             binding_proxy_ok.push_back(proxy_candidate);
 
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
@@ -314,7 +328,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         // First which targets are in a feedback loop, over every binding: each binding of
         // such an image takes the loop's layout (one sampled elsewhere would otherwise have
         // its range in another layout than its descriptor says).
-        for (const auto& [image_id, desc_ptr] : image_bindings) {
+        for (const auto& [image_id, desc_ptr] : draw_bindings.image_bindings) {
             if (image_id) {
                 auto& image = texture_cache.GetImage(image_id);
                 if (image.binding.is_target && OverlapsTarget(image_id, desc_ptr->view_info.range)) {
@@ -324,7 +338,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     }
     if (!on_helper && instance.IsCompressibleImages()) {
-        for (const auto& [image_id, desc_ptr] : image_bindings) {
+        for (const auto& [image_id, desc_ptr] : draw_bindings.image_bindings) {
             if (!image_id) {
                 continue;
             }
@@ -343,13 +357,16 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
 
     // Second pass to re-bind images that were updated after binding
-    for (u32 binding_index = 0; binding_index < image_bindings.size(); ++binding_index) {
-        auto& [image_id, desc_ptr] = image_bindings[binding_index];
-        auto* memo_entry = image_binding_entries[binding_index];
+    for (u32 binding_index = 0; binding_index < draw_bindings.image_bindings.size(); ++binding_index) {
+        auto& [image_id, desc_ptr] = draw_bindings.image_bindings[binding_index];
+        auto* memo_entry = draw_bindings.image_binding_entries[binding_index];
         const auto& desc = *desc_ptr;
         bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            draw_bindings.image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            if (Verify2RecordViews()) {
+                draw_bindings.NoteSampledView({}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral, nullptr);
+            }
         } else {
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
@@ -361,7 +378,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 set_ok = false;
             }
 
-            bound_images.emplace_back(image_id);
+            draw_bindings.bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
             auto& image_view = texture_cache.FindTexture(
@@ -498,7 +515,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (image.prompt_atlas && !is_storage && prompts->Active()) {
                 if (const vk::ImageView atlas = prompts->AtlasView(runtime, image, desc.view_info)) {
                     image.usage.texture = 1u;
-                    image_infos.emplace_back(VK_NULL_HANDLE, atlas, vk::ImageLayout::eShaderReadOnlyOptimal);
+                    draw_bindings.image_infos.emplace_back(VK_NULL_HANDLE, atlas, vk::ImageLayout::eShaderReadOnlyOptimal);
                     set_ok = false;
                     continue;
                 }
@@ -506,7 +523,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (image.prompt_icon && !is_storage && prompts->Active()) {
                 if (const vk::ImageView icon = prompts->View(image.prompt_icon, desc.view_info)) {
                     image.usage.texture = 1u;
-                    image_infos.emplace_back(VK_NULL_HANDLE, icon, vk::ImageLayout::eShaderReadOnlyOptimal);
+                    draw_bindings.image_infos.emplace_back(VK_NULL_HANDLE, icon, vk::ImageLayout::eShaderReadOnlyOptimal);
                     set_ok = false;
                     continue;
                 }
@@ -519,7 +536,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
                 if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
                     image.usage.texture = 1u;
-                    image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
+                    draw_bindings.image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
                     if (set_ok && binding_index < resolved.size()) {
                         resolved[binding_index] = {image_id, proxy->view, image.backing,
                                                    desc.view_info.range, true};
@@ -560,7 +577,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 // bbport: the display pass reads the upscaled frame (scaled presets).
                 upscaler->RedirectSampled(image_id, image_view.info, view, layout);
             }
-            image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
+            draw_bindings.image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
+            if (Verify2RecordViews()) {
+                draw_bindings.NoteSampledView(image_id, view, layout, &image);
+            }
             if (set_ok && binding_index < resolved.size()) {
                 resolved[binding_index] = {image_id, *image_view.image_view, image.backing,
                                            desc.view_info.range};
@@ -568,7 +588,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
         }
     }
-    if (set_ok && image_bindings.size() == stage.images.size() &&
+    if (set_ok && draw_bindings.image_bindings.size() == stage.images.size() &&
         scene_targets->Generation() == scene_generation) {
         // Remember the set: the same T#s resolve the same way while no image is (un)registered.
         set_slot->generation = texture_cache.RegistryGeneration();
@@ -584,14 +604,14 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     u32 info_index = first_image_idx;
     u32 binding_index = 0;
     for (const u32 array_size : image_descriptor_array_sizes) {
-        const bool is_storage = image_bindings[binding_index].second->type ==
+        const bool is_storage = draw_bindings.image_bindings[binding_index].second->type ==
                                 VideoCore::TextureCache::BindingType::Storage;
-        set_writes[write_index++] = vk::WriteDescriptorSet{
+        draw_bindings.set_writes[write_index++] = vk::WriteDescriptorSet{
             .dstBinding = binding.unified,
             .descriptorCount = array_size,
             .descriptorType =
                 is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
-            .pImageInfo = &image_infos[info_index],
+            .pImageInfo = &draw_bindings.image_infos[info_index],
         };
         info_index += array_size;
         binding_index += array_size;
@@ -606,12 +626,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 // Behind the temporal upscaler the output shows the detail of the output's mip level, and
 // surfaces seen at a grazing angle (stairs, floors, walls along the view) stay blurred.
 // Mipmapped linear samplers of graphics draws get BB_ANISO (16; 0 = the game's) times.
+bool Rasterizer::ForceAnisoWanted() noexcept {
+    static const int forced = [] {
+        const char* value = bb_env("BB_ANISO");
+        return value ? std::atoi(value) : 16;
+    }();
+    return forced > 1 && !BbToggle::Disabled(BbToggle::ForcedAniso);
+}
+
 void Rasterizer::ForceAnisotropy(Gcn::Sampler& sharp, bool is_depth) const {
     static const int forced = [] {
         const char* value = bb_env("BB_ANISO");
         return value ? std::atoi(value) : 16;
     }();
-    if (!is_depth && !pipeline_is_compute) {
+    if (!is_depth && !draw_bindings.pipeline_is_compute) {
         // The game's filters, once per kind: min filter, mip filter, ratio.
         static std::atomic<u64> seen{0};
         const u32 kind = u32(sharp.xy_min_filter) * 3 * 5 + u32(sharp.mip_filter) * 5 +
@@ -625,7 +653,7 @@ void Rasterizer::ForceAnisotropy(Gcn::Sampler& sharp, bool is_depth) const {
                         sharp.MaxAniso());
         }
     }
-    if (forced <= 1 || is_depth || pipeline_is_compute || BbToggle::Disabled(BbToggle::ForcedAniso) ||
+    if (forced <= 1 || is_depth || draw_bindings.pipeline_is_compute || BbToggle::Disabled(BbToggle::ForcedAniso) ||
         sharp.mip_filter == Gcn::MipFilter::None ||
         (sharp.xy_min_filter != Gcn::Filter::Bilinear &&
          sharp.xy_min_filter != Gcn::Filter::AnisoLinear)) {
@@ -652,15 +680,19 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
             prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
         ForceAnisotropy(ssharp, sampler.is_depth);
         const auto vk_sampler = texture_cache.GetSampler(
-            ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
-        image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
-        auto& set_write = set_writes[write_index++];
+            ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : draw_bindings.sampler_lod_bias);
+        draw_bindings.image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+        auto& set_write = draw_bindings.set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified++;
+        if (Verify2RecordViews()) {
+            draw_bindings.NoteSampledSampler(vk_sampler, ssharp, set_write.dstBinding,
+                                             sampler.is_depth);
+        }
         set_write.dstArrayElement = 0;
         set_write.descriptorCount = 1;
         set_write.descriptorType = vk::DescriptorType::eSampler;
-        set_write.pImageInfo = &image_infos.back();
+        set_write.pImageInfo = &draw_bindings.image_infos.back();
     }
 }
 
@@ -731,16 +763,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* image
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
-            image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            draw_bindings.image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+            if (Verify2RecordViews()) {
+                draw_bindings.NoteSampledView({}, VK_NULL_HANDLE, vk::ImageLayout::eGeneral, nullptr);
+            }
             continue;
         }
         texture_cache.MarkFound(entry.id);
         auto& image = texture_cache.GetImage(entry.id);
         image.binding.is_bound = 1u;
-        bound_images.emplace_back(entry.id);
+        draw_bindings.bound_images.emplace_back(entry.id);
         image.usage.texture = 1u;
         if (entry.proxy) {
-            image_infos.emplace_back(VK_NULL_HANDLE, entry.view,
+            draw_bindings.image_infos.emplace_back(VK_NULL_HANDLE, entry.view,
                                      scene_targets->PrepareSample(image, entry.range.base.level));
             ++proxy_samples;
             continue;
@@ -750,7 +785,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* image
                                     : vk::ImageLayout::eShaderReadOnlyOptimal;
         barrier |= runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
                                    vk::AccessFlagBits2::eShaderRead, entry.range);
-        image_infos.emplace_back(VK_NULL_HANDLE, entry.view, image.backing->state.layout);
+        draw_bindings.image_infos.emplace_back(VK_NULL_HANDLE, entry.view, image.backing->state.layout);
     }
     (void)first_image_idx;
     return true;

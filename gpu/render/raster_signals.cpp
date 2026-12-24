@@ -253,17 +253,17 @@ bool Rasterizer::WriteTimestampOnGpu(VAddr address, bool end_of_pipe) {
 }
 
 bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
-    // Off by default on GFX8 (Polaris, RX 4xx/5xx): the guest stalls there with labels written by
-    // the GPU (#203, RX 580: nothing submitted for 5 s after the first cutscene; BB_FREE_CHECK=1,
-    // which also turns them off, fixes it). BB_GPU_LABELS=1 forces them on.
-    static const bool enabled = [this] {
+    // Off by default on every GPU: the 2026-11-02 A/B found no gain from GPU-written labels (PC
+    // within the 1 % run-to-run noise, Deck median +0.9 % in noise), and they are the suspected
+    // cause of the heap corruption in #32. BB_GPU_LABELS=1 restores the GPU path.
+    static const bool enabled = [] {
         const char* env = bb_env("BB_GPU_LABELS");
-        if (!env && instance.IsAmdGfx8()) {
+        if (!env || !env[0]) {
             std::printf("GPU: end-of-pipe labels are written by a CPU thread after the GPU "
-                        "(GFX8; BB_GPU_LABELS=1: by the GPU)\n");
+                        "(BB_GPU_LABELS=1: by the GPU)\n");
             return false;
         }
-        return !env || env[0] != '0';
+        return env[0] != '0';
     }();
     if (!enabled || BbFreeCheck::Enabled() || (num_bytes != 4 && num_bytes != 8) ||
         address % num_bytes != 0) {

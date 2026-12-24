@@ -182,7 +182,7 @@ void Rasterizer::WatchDraw(const GraphicsPipeline* pipeline, const RenderState& 
     const auto& regs = Regs();
     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    const VAddr target = cb_descs[0].first ? texture_cache.GetImage(cb_descs[0].first).info.guest_address : 0;
+    const VAddr target = draw_bindings.cb_descs[0].first ? texture_cache.GetImage(draw_bindings.cb_descs[0].first).info.guest_address : 0;
     const u64 key = vs.pgm_hash * 0x9E3779B97F4A7C15ull ^ (ps ? ps->pgm_hash : 0) ^ target;
     const auto bits = [](float f) { return u64(std::bit_cast<u32>(f)); };
     std::vector<u64> fields;
@@ -194,10 +194,10 @@ void Rasterizer::WatchDraw(const GraphicsPipeline* pipeline, const RenderState& 
     fields.push_back(u64(u16(sc.top_left_x)) << 48 | u64(u16(sc.top_left_y)) << 32 |
                      u64(u16(sc.bottom_right_x)) << 16 | u16(sc.bottom_right_y));
     fields.push_back(bits(target_scale[0]) << 32 | bits(target_scale[1]));
-    fields.push_back(bits(push_data.xoffset) << 32 | bits(push_data.yoffset));
+    fields.push_back(bits(draw_bindings.push_data.xoffset) << 32 | bits(draw_bindings.push_data.yoffset));
     fields.push_back(u64(state.width) << 32 | state.height);
     static const bool textures = bb_env("BB_DRAW_WATCH_TEXTURES") != nullptr;
-    for (const auto id : textures ? bound_images : decltype(bound_images){}) {
+    for (const auto id : textures ? draw_bindings.bound_images : decltype(draw_bindings.bound_images){}) {
         const auto& info = texture_cache.GetImage(id).info;
         fields.push_back(info.guest_address);
         fields.push_back(u64(info.size.width) << 32 | info.size.height);

@@ -375,7 +375,13 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::LayerBind(VAddr addres
             // would only bring them here again; the arena mixed them). All in one mirror: from
             // the second time (a reading binding brought it back every frame meanwhile: ~200 MiB/s
             // each way and traps set and cleared, the recording thread saturated at 42 FPS).
-            if (resolution.kind == Kind::Mixed || layer_write_bounces.Overlaps(first, end)) {
+            // BB_LAYER_MIXED_SECOND_CHANCE=1: mixed too is demoted once and made dynamic only
+            // when it comes back, so a frame-sized buffer over the tail of a freed render target
+            // does not stay in place for good before NoteGpuWrite makes its bytes known.
+            // Based on CharlExMachina/pera-bloodborne@d005b1e4 by Carlos Eduardo Pérez Villanueva.
+            static const bool mixed_second_chance = bb_env_on("BB_LAYER_MIXED_SECOND_CHANCE");
+            if ((resolution.kind == Kind::Mixed && !mixed_second_chance) ||
+                layer_write_bounces.Overlaps(first, end)) {
                 dynamic_blocks.Add({first, end});
                 const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
                 for (u64 block = first; block < end; ++block) {
@@ -466,10 +472,35 @@ bool BufferCache::LayerEligible(u64 block) {
     }
     bool known = true;
     asset_bytes.ForEachGap(address, address + block_size, [&](u64 start, u64 end) {
-        known = known && gpu_written_bytes.Contains(start, end) &&
+        known = known && (gpu_written_bytes.Contains(start, end) ||
+                          LayerImageBytes(start, end)) &&
                 LayerGpuWriteToVram(start, end - start);
     });
     return known && Layer().ResolveInPlace(address, block_size).has_value();
+}
+
+bool BufferCache::LayerImageBytes(VAddr start, VAddr end) {
+    // BB_LAYER_IMAGE_BYTES=1: image bytes count as known (default off until A/B). The game reuses
+    // render-target memory: a buffer the GPU writes over the tail of another target then found
+    // those blocks unknown, the binding mixed, and its 15-30 MiB went in place for good (dynamic).
+    // Based on CharlExMachina/pera-bloodborne@d005b1e4 by Carlos Eduardo Pérez Villanueva.
+    static const bool on = [] {
+        const char* env = bb_env("BB_LAYER_IMAGE_BYTES");
+        return env && env[0] == '1';
+    }();
+    if (!on) {
+        return false;
+    }
+    IntervalList<> covered;
+    bool clean = true;
+    texture_cache.ForEachImageInRegion(start, end - start, [&](ImageId, Image& image) {
+        if (!image.SafeToDownload()) {
+            clean = false;
+            return;
+        }
+        covered.Add({image.info.guest_address, image.info.guest_address + image.info.guest_size});
+    });
+    return clean && covered.Contains(start, end);
 }
 
 namespace {

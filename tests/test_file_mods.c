@@ -15,6 +15,9 @@ uintptr_t runtime_lookup(const RuntimeExport *table,size_t n,const char *name) {
     return 0;
 }
 int main(void) {
+    /* The test's own folders only: an exported game/update folder must not overlay them. */
+    unsetenv("BB_GAME_DIR");
+    unsetenv("BB_UPDATE_DIR");
     char root[]="/tmp/bbport-mod-files-XXXXXX";
     assert(mkdtemp(root));
     char game[512],user[512],source[512],link[512];

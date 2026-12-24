@@ -49,6 +49,7 @@ extern char** environ;
 #include "bbport_free_check.h"
 #include "render/gcn_to_vk.h"
 #include "render/blob_store.h"
+#include "render/driver_pcache.h"
 #include "render/pipeline_cache.h"
 #include "bbport_settings.h"
 #include "render/pipeline_store.h"
@@ -199,10 +200,14 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes},
       profile{MakeProfile(instance_, sparse_page_shift)} {
     sel.regs = &liverpool->regs;
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
-    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-               vk::to_string(cache_result));
-    pipeline_cache = std::move(cache);
+    if (RegsState::Mode() != 0) {
+        select_regs = std::make_unique<RegsState>(liverpool->regs);
+        remembered = std::make_unique<RememberedSelection[]>(RememberedSlots);
+    }
+    pipeline_cache = DriverPcache::Create(instance);
+    if (DriverPcache::Enabled()) {
+        driver_pcache = std::make_unique<DriverPcache::Saver>(instance, *pipeline_cache);
+    }
 }
 
 PipelineCache::~PipelineCache() {
@@ -212,6 +217,13 @@ PipelineCache::~PipelineCache() {
 }
 
 bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
+    // BB_SHADER_V2=verify: the comparison forces the old selection and is a debugging path; do
+    // not prepare keys that its forced selection would not produce.
+    if (ShaderV2::Verify()) {
+        return false;
+    }
+    // The workers run the v2 pair gate too (TryV2Stages without compiling), so their key carries
+    // v2_stages when the modules are there.
     // Tessellation stages read constant buffers from memory at selection time: not prepared.
     if (worker_sel.regs->stage_enable.hs_en) {
         return false;

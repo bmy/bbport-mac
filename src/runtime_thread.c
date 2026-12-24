@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -47,6 +48,7 @@ typedef struct GuestThread {
     ThreadAttr attr;
     char name[32];
     int detached, finished, joined, host_owned;
+    _Atomic int started; /* the guest entry is about to run */
     jmp_buf exit_jump;
     struct GuestThread *next;
     unsigned char *stack_memory; /* the low stack it runs on (Windows: switched to at its start) */
@@ -161,6 +163,7 @@ static GuestThread *new_thread(void) {
     }
     if (!t) return NULL;
     t->attr=(ThreadAttr){.magic=ATTR_MAGIC,.policy=1,.prio=DEFAULT_PRIO,.stack=DEFAULT_STACK,.affinity=0x7f};
+    atomic_init(&t->started,0);
     return t;
 }
 static void publish(GuestThread *t) {
@@ -309,24 +312,43 @@ static void run_guest(void *p) {
     GuestThread *t=p;
     if (!setjmp(t->exit_jump)) t->result=t->entry(t->argument);
 }
+/* The last point before the guest's first instruction (on Windows, after the stack switch). */
+static void run_guest_started(void *p) {
+    GuestThread *t=p;
+    atomic_store_explicit(&t->started,1,memory_order_release);
+    run_guest(t);
+}
+/* BB_THREAD_START_DELAY_US (with BB_THREAD_START_DELAY_NAME): widens the window between
+ * scePthreadCreate and the guest's first instruction, for the movie's audio thread race. */
+static void delay_start(GuestThread *t) {
+    long long usec=bb_env_int("BB_THREAD_START_DELAY_US",0);
+    if (usec<=0) return;
+    const char *name=bb_env("BB_THREAD_START_DELAY_NAME");
+    if (name && *name && !strstr(t->name,name)) return;
+    struct timespec nap={(time_t)(usec/1000000),(long)(usec%1000000)*1000};
+    fprintf(stderr,"Runtime: guest thread '%s' start delayed %lld us\n",t->name,usec);
+    while (nanosleep(&nap,&nap) && errno==EINTR) {}
+}
 void runtime_re_watch_thread(void);
 static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
     runtime_re_watch_thread();
     set_host_name(t->name);
+    delay_start(t);
 #ifdef _WIN32
     /* winpthreads ignores a given stack: the guest runs on its low one, fully committed (the
      * game's frames skip Windows' guard pages). */
-    if (t->stack_memory) bb_run_on_stack(run_guest,t,t->stack_memory,t->stack_memory+t->stack_bytes);
-    else run_guest(t);
+    if (t->stack_memory) bb_run_on_stack(run_guest_started,t,t->stack_memory,t->stack_memory+t->stack_bytes);
+    else run_guest_started(t);
 #else
-    run_guest(t);
+    run_guest_started(t);
 #endif
     runtime_thread_keys_cleanup();
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
     return t->result;
 }
+static void wait_started(GuestThread *t);
 static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,void *argument,const char *name) {
     if (!out || !entry) return ERR(22);
     ThreadAttr *a=NULL;
@@ -355,6 +377,8 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
     int e=pthread_create(&t->host,&host,host_start,t);
     pthread_attr_destroy(&host);
     if (e) { fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21); }
+    /* The game may free what the new thread first uses as soon as this returns (the movie). */
+    wait_started(t);
     if (t->detached) pthread_detach(t->host);
     pthread_mutex_lock(&lock); ++created; pthread_mutex_unlock(&lock);
     printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
@@ -375,11 +399,32 @@ static ABI int32_t thread_join(GuestThread *t,void **result) {
     pthread_mutex_lock(&lock); ++joined_count; pthread_mutex_unlock(&lock);
     return 0;
 }
+/* The game creates the thread behind a movie's mutex and frees that mutex when the movie is torn
+ * down, before the thread has run (issue #392: DLLightMutex.cpp(126) at the opening movie). Wait
+ * for the guest entry before returning from scePthreadCreate and before detaching; no lock is held
+ * here, and the wait is bounded so a thread that never starts cannot hold the game up. */
+static void wait_started(GuestThread *t) {
+    if (atomic_load_explicit(&t->started,memory_order_acquire)) return;
+    const long long grace=bb_env_int("BB_THREAD_DETACH_GRACE_US",50000);
+    if (grace<=0) return;
+    const uint64_t usec=(uint64_t)(grace>3600000000LL ? 3600000000LL : grace); /* at most an hour */
+    const uint64_t deadline=runtime_wait_clock()+usec*1000;
+    while (!atomic_load_explicit(&t->started,memory_order_acquire)) {
+        if (runtime_wait_clock()>=deadline) break;
+        struct timespec nap={0,200000}; /* 200 us: a host thread's start is a few ms at most */
+        nanosleep(&nap,NULL);
+    }
+    if (!atomic_load_explicit(&t->started,memory_order_acquire))
+        fprintf(stderr,"Runtime: guest thread '%s' did not start within %lld us\n",t->name,grace);
+}
 static ABI int32_t thread_detach(GuestThread *t) {
     if (!find_thread(t)) return ERR(3);
     if (t->detached) return ERR(22);
     t->detached=1;
-    if (!t->host_owned) pthread_detach(t->host);
+    if (!t->host_owned) {
+        wait_started(t);
+        pthread_detach(t->host);
+    }
     return 0;
 }
 static ABI __attribute__((noreturn)) void thread_exit(void *value) {

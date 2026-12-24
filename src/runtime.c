@@ -199,6 +199,7 @@ static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
 static ABI size_t guest_strlen(const char *text) { return strlen(text); }
 static ABI __attribute__((noreturn)) void guest_libc_exit(int status) {
     printf("Runtime: guest requested exit(%d)\n", status);
+    bbgpu_save_pipeline_caches();
     runtime_finalize(NULL);
     runtime_report();
     exit(status);

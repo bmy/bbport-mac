@@ -144,6 +144,9 @@ uintptr_t runtime_rtc_resolve(const char *name);
 const char *runtime_file_user_dir(void);
 /* A guest path ("/app0/...") as the host file it maps to: 0, or an errno. */
 int runtime_file_host_path(const char *guest,char *out,size_t size);
+/* The update's and the game's host folders for a guest path (issue #397): 0, or ENOENT without an
+ * update. Readers of several files of one folder try the update's folder, then the game's. */
+int runtime_file_host_dirs(const char *guest,char *update,size_t update_size,char *base,size_t base_size);
 /* runtime_remote.c: the game's files fetched from a phone over adb on first open (BB_APP0_ADB). */
 void runtime_remote_configure(const char *app0);
 int runtime_remote_fetch(const char *host);

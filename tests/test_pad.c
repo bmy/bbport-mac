@@ -20,6 +20,10 @@ int runtime_memory_low_info(uintptr_t address, int *prot, uintptr_t *end) { (voi
 int bbgpu_video_active(void) { return 0; }
 int bbgpu_world_active(void) { return 1; }
 unsigned long long bbgpu_world_us(void) { return 0; }
+void bbgpu_frame_counters(uint64_t *frames, uint64_t *draws) {
+    if (frames) *frames=0;
+    if (draws) *draws=0;
+}
 int bbgpu_video_skip(void) { return 0; }
 int bbgpu_free_camera(void) { return 0; }
 void runtime_re_watch_tick(const void *pad_buffer, uint64_t reads) { (void)pad_buffer; (void)reads; }
@@ -85,6 +89,19 @@ int main(void) {
     assert(pad_read_state(1,&data)==0 && data.touch_count==1 && data.touches[0].x==1440);
     inject(path,"");
     assert(pad_read_state(1,&data)==0 && data.buttons==0 && data.touch_count==0);
+    /* The press that closes the text dialog stays out of the game until it is released; the next
+     * press reaches it. */
+    capture=1;
+    inject(path,"cross");
+    assert(pad_read_state(1,&data)==0 && data.buttons==0);
+    capture=0;
+    assert(pad_read_state(1,&data)==0 && !(data.buttons & BTN_CROSS));
+    inject(path,"");
+    assert(pad_read_state(1,&data)==0 && data.buttons==0);
+    inject(path,"cross");
+    assert(pad_read_state(1,&data)==0 && (data.buttons & BTN_CROSS));
+    inject(path,"");
+    assert(pad_read_state(1,&data)==0 && data.buttons==0);
 
     SDL_VirtualJoystickTouchpadDesc touch={.nfingers=2};
     SDL_VirtualJoystickDesc desc;
@@ -137,6 +154,22 @@ int main(void) {
     SDL_Quit();
     unlink(path);
     unlink(config);
+    /* The round dead zone: inside it the centre; along one axis as the per-axis one; a push close
+     * to an axis keeps its small part of the other one (per axis it was dropped). */
+    {
+        const int dz=pad_deadzone, outer=pad_deadzone_outer;
+        pad_deadzone=10; pad_deadzone_outer=127;
+        uint8_t x=0, y=0;
+        stick_round(6,6,&x,&y); assert(x==128 && y==128);       /* length 8.5: inside */
+        stick_round(0,-9,&x,&y); assert(x==128 && y==128);
+        stick_round(127,0,&x,&y); assert(x==255 && y==128);     /* full: full */
+        stick_round(-128,0,&x,&y); assert(x==0 && y==128);
+        stick_round(0,40,&x,&y); assert(x==128 && y==161);      /* 128 + 128*30/117 */
+        stick_round(8,100,&x,&y);                               /* per axis: x 128 */
+        assert(x>=133 && x<=136 && y>=225 && y<=228);
+        stick_round(127,127,&x,&y); assert(x==255 && y==255);   /* a square gate's corner */
+        pad_deadzone=dz; pad_deadzone_outer=outer;
+    }
     /* Mouse: names, the look stick's speed-to-deflection at two frame rates, the wheel's presses. */
     assert(key_from_name("Mouse Left")==MOUSE_KEY+SDL_BUTTON_LEFT && key_from_name("wheel down")==MOUSE_WHEEL_DOWN);
     for (int rate=60;rate<=240;rate*=4) {

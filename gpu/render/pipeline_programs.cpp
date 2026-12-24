@@ -305,6 +305,34 @@ PipelineCache::Result PipelineCache::LookUpProgram(PipelineSelection& sel,
     return {&info, it->module, it->spec.fetch_shader_data, HashCombine(params.hash, perm_idx)};
 }
 
+bool PipelineCache::RefreshProgramInfo(Program& program, const Shader::ShaderParams& params,
+                                       bool worker) {
+    auto& info = program.info;
+    info.pgm_base = params.Base(); // the inline constant buffer addresses depend on it
+    info.user_data = params.user_data;
+    info.RefreshFlatBuf();
+    const u32* fetch = info.has_fetch_shader
+                           ? Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base)
+                           : nullptr;
+    if (fetch && !worker && program_write_sync) {
+        program_write_sync(reinterpret_cast<VAddr>(fetch), 256);
+    }
+    if (fetch && !FetchCodeDecodes(fetch)) {
+        SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096);
+        if (!FetchCodeDecodes(fetch)) {
+            static std::atomic<u32> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "program {:#x}: its fetch shader at {} does not decode "
+                            "({:#010x} {:#010x}): draw skipped",
+                            params.hash, fmt::ptr(fetch), fetch[0], fetch[1]);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
                                                 SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
@@ -341,29 +369,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         program.info_template = std::make_unique<Shader::Info>(program.info);
     }
     auto& info = program.info;
-    info.pgm_base = params.Base(); // the inline constant buffer addresses depend on it
-    info.user_data = params.user_data;
-    info.RefreshFlatBuf();
-    const u32* fetch = info.has_fetch_shader
-                           ? Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base)
-                           : nullptr;
-    if (fetch && !sel.worker && program_write_sync) {
-        program_write_sync(reinterpret_cast<VAddr>(fetch), 256);
-    }
-    if (fetch) {
-        if (!FetchCodeDecodes(fetch)) {
-            SyncProgramMemory(reinterpret_cast<VAddr>(fetch), 4096);
-            if (!FetchCodeDecodes(fetch)) {
-                static std::atomic<u32> reported{0};
-                if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    LOG_WARNING(Render_Vulkan,
-                                "program {:#x}: its fetch shader at {} does not decode "
-                                "({:#010x} {:#010x}): draw skipped",
-                                params.hash, fmt::ptr(fetch), fetch[0], fetch[1]);
-                }
-                return {};
-            }
-        }
+    if (!RefreshProgramInfo(program, params, sel.worker != nullptr)) {
+        return {};
     }
     auto& modules = program.modules;
     // A known permutation, compared without building the specialization (Matches; the

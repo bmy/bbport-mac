@@ -23,6 +23,8 @@ import sys
 import zlib
 from pathlib import Path
 
+import game_files
+
 # The retail releases (the list of content IDs from PR #117): Bloodborne, then the editions with
 # The Old Hunters. The executable decides in the end: SUPPORTED_IMAGE.
 SUPPORTED_TITLES = ('CUSA00900', 'CUSA00207', 'CUSA00208', 'CUSA00299', 'CUSA01363',  # US EU UK JP AS
@@ -37,10 +39,12 @@ LANCE_60FPS_IMAGE = 'bbc91f4dff6bc3118b039464289e39878a8fdfc802a07fab9d5fe84d935
 CHECKED_FOLDER = 'dvdroot_ps4/shader'
 
 
-def image_sha256(game):
-    """The SHA-256 of eboot.bin's loaded image (its loadable segments at their addresses)."""
+def image_sha256(game, update=game_files.AUTO):
+    """The SHA-256 of eboot.bin's loaded image (its loadable segments at their addresses).
+    The update folder's eboot.bin, when it has one."""
     from prepare import parse_self, span  # same directory
-    elf, header, ph, _segments, _missing = parse_self((Path(game) / 'eboot.bin').read_bytes())
+    elf, header, ph, _segments, _missing = parse_self(
+        game_files.GameFiles(game, update=update).read_bytes('eboot.bin'))
     loads = [p for p in ph if p['type'] in (1, 0x61000010)]
     image = bytearray(max(p['vaddr'] + p['memsz'] for p in loads))
     for p in loads:
@@ -61,10 +65,11 @@ def dcx_broken(path):
         return True
 
 
-def broken_files(game, folder=CHECKED_FOLDER):
-    """The .dcx files under the game's folder that do not unpack (paths relative to the game)."""
-    root = Path(game)
-    return [str(f.relative_to(root)) for f in sorted((root / folder).rglob('*.dcx')) if dcx_broken(f)]
+def broken_files(game, folder=CHECKED_FOLDER, update=game_files.AUTO):
+    """The .dcx files under the game's (and update's) folder that do not unpack (paths relative
+    to the game)."""
+    return [relative.as_posix() for relative, path in game_files.GameFiles(game, update=update).walk(folder)
+            if relative.suffix.casefold() == '.dcx' and dcx_broken(path)]
 
 
 # Texture packs (#240): upscaled map textures, baked into the game folder or merged from the mods
@@ -81,14 +86,15 @@ TEXTURE_PACK_MIN_ENTRY = 256 << 10
 
 
 def texture_files(game):
-    """The map texture archives (.tpfbhd, read with their .tpfbdt) and loose .tpf.dcx files.
-    Directory links are followed: mods.py's merged view links the folders no mod changes."""
-    found = []
-    for folder, _dirs, names in os.walk(Path(game) / 'dvdroot_ps4/map', followlinks=True):
-        for name in names:
-            if name.casefold().endswith(('.tpfbhd', '.tpf.dcx')):
-                found.append(Path(folder) / name)
-    return sorted(found)
+    """(path relative to the game, host path, from the update) of the map texture archives
+    (.tpfbhd, read with their .tpfbdt), their data files and loose .tpf.dcx files. Directory links
+    are followed: mods.py's merged view links the folders no mod changes; the update's textures
+    replace the game's."""
+    files = game_files.GameFiles(game)
+    update = files.update
+    return [(relative, path, update is not None and path.is_relative_to(update))
+            for relative, path in files.walk('dvdroot_ps4/map')
+            if path.name.casefold().endswith(('.tpfbhd', '.tpfbdt', '.tpf.dcx'))]
 
 
 def tpf_side(blob):
@@ -106,10 +112,13 @@ def tpf_side(blob):
     return max(struct.unpack_from('<HH', tpf, 28))
 
 
-def archive_side(bhd_path):
-    """The larger side of the first oversized texture in a .tpfbhd/.tpfbdt pair, else 0."""
-    bdt_path = next((p for p in bhd_path.parent.iterdir() if p.name.casefold() ==
-                     bhd_path.name[:-3].casefold() + 'bdt'), None)
+def archive_side(bhd_path, resolve_bdt=None):
+    """The larger side of the first oversized texture in a .tpfbhd/.tpfbdt pair, else 0.
+    `resolve_bdt(name)`: the pair's host path with the update/base rule of a game file."""
+    sibling = next((p for p in bhd_path.parent.iterdir() if p.name.casefold() ==
+                    bhd_path.name[:-3].casefold() + 'bdt'), None)
+    bdt_path = resolve_bdt(sibling.name if sibling is not None else bhd_path.name[:-3] + 'bdt') \
+        if resolve_bdt is not None else sibling
     bhd = bhd_path.read_bytes()
     # BHF4 with the game's 36-byte entries: flags, -1, packed size, unpacked size, offset, id, name.
     if bdt_path is None or bhd[:4] != b'BHF4' or struct.unpack_from('<q', bhd, 0x20)[0] != 36:
@@ -129,12 +138,15 @@ def archive_side(bhd_path):
 
 
 def find_texture_pack(game, files):
-    """(file, side) for the first of `files` with a texture larger than the retail game's."""
-    for path in files:
+    """(file, side) for the first of `files` (relative, path, from the update) with a texture
+    larger than the retail game's."""
+    game_file = game_files.GameFiles(game)
+    for relative, path, _update in files:
         try:
             if path.name.casefold().endswith('.tpfbhd'):
-                side = archive_side(path)
-            elif path.stat().st_size >= TEXTURE_PACK_MIN_ENTRY:
+                side = archive_side(path, lambda name, folder=relative.parent:
+                                    game_file.path(folder / name))
+            elif path.name.casefold().endswith('.tpf.dcx') and path.stat().st_size >= TEXTURE_PACK_MIN_ENTRY:
                 with open(path, 'rb') as f:
                     side = tpf_side(f.read(0x4C + 512))
             else:
@@ -142,7 +154,7 @@ def find_texture_pack(game, files):
         except (OSError, struct.error, IndexError):
             continue
         if side > RETAIL_TEXTURE_SIDE:
-            return str(path.relative_to(game)), side
+            return relative.as_posix(), side
     return None
 
 
@@ -150,15 +162,16 @@ def texture_pack(game, cache=None):
     """(file, side): a map texture of the game folder larger than the retail game's (its file,
     relative to the game, and its larger side), or None. `cache`: a JSON file that keeps the
     answer until a texture file's size or time changes (the first look reads ~8600 entries)."""
-    game = Path(game)
     files = texture_files(game)
     stats = []
-    for path in files:
+    for relative, path, from_update in files:
         try:
             st = path.stat()
         except OSError:
             continue
-        stats.append((str(path.relative_to(game)), st.st_size, st.st_mtime_ns))
+        # A stable source mark, not the host path: a mod overlay is a new out/mod-game-* each run
+        # (the cache must survive that), while an update file changes what the game reads.
+        stats.append((relative.as_posix(), from_update, st.st_size, st.st_mtime_ns))
     key = hashlib.sha256(repr(stats).encode()).hexdigest()
     if cache:
         try:
@@ -178,7 +191,7 @@ def texture_pack(game, cache=None):
     return found
 
 
-def problem(game, image_hash=None):
+def problem(game, image_hash=None, update=game_files.AUTO):
     """None for the supported game, else (kind, title, version): kind is 'missing_update' (base
     game or an older update), 'wrong_eboot' (param.sfo says 1.09, eboot.bin is another version),
     'patched_eboot' (the 1.09 eboot.bin with a 60 fps patch baked in), 'other_title' (another
@@ -187,15 +200,16 @@ def problem(game, image_hash=None):
     if os.environ.get('BB_SKIP_GAME_CHECK') == '1':
         return None
     from prepare import sfo
+    files = game_files.GameFiles(game, update=update)
     try:
-        info = sfo((Path(game) / 'sce_sys/param.sfo').read_bytes())
+        info = sfo(files.read_bytes('sce_sys/param.sfo'))
     except (OSError, ValueError, IndexError):
         info = {}
     title, version = info.get('TITLE_ID', '?'), info.get('APP_VER', '?')
     try:
-        image_hash = image_hash or image_sha256(game)
+        image_hash = image_hash or image_sha256(game, update=files.update)
         if image_hash == SUPPORTED_IMAGE:
-            return ('damaged_files', title, version) if broken_files(game) else None
+            return ('damaged_files', title, version) if broken_files(game, update=files.update) else None
     except (OSError, ValueError, IndexError, StopIteration, KeyError):
         return 'unreadable', title, version
     if image_hash == LANCE_60FPS_IMAGE:
@@ -211,15 +225,15 @@ def explain(kind, title, version):
     """What is wrong and what to do, for the log (English)."""
     found = f'Found {title} version {version} (sce_sys/param.sfo).'
     return {
-        'missing_update': f'{found} bbport needs the 1.09 update merged into the game folder: copy '
-                          'everything from the dumped 1.09 update (e.g. CUSA03173-patch) into the '
-                          'game folder, replacing files (eboot.bin and sce_sys too).',
-        'wrong_eboot': f'{found} param.sfo is from 1.09 but eboot.bin is not: copy eboot.bin from '
-                       'the dumped 1.09 update into the game folder, replacing the old one.',
+        'missing_update': f'{found} bbport needs the 1.09 update: point the launcher\'s update '
+                          'folder at the dumped 1.09 update (e.g. CUSA03173-patch), or put it '
+                          'beside the game folder as CUSA03173-UPDATE. Copying the update over the '
+                          'game folder, replacing files, works too.',
+        'wrong_eboot': f'{found} param.sfo is from 1.09 but eboot.bin is not: use the eboot.bin of '
+                       'the dumped 1.09 update (the update folder, or replace the game folder\'s).',
         'patched_eboot': f'{found} This eboot.bin has the 60 fps patch by Lance McDonald applied '
                          'to it, which crashes the game when the gestures menu opens (bbport has its '
-                         'own 60 fps): copy eboot.bin from a clean dump of the 1.09 update into the '
-                         'game folder, replacing this one.',
+                         'own 60 fps): use a clean 1.09 eboot.bin from the update folder.',
         'other_title': f'{found} This is not a retail release of Bloodborne: bbport runs Bloodborne '
                        '(any region, The Old Hunters editions too) with update 1.09.',
         'unreadable': f'{found} eboot.bin could not be read as a decrypted PS4 executable: dump '
@@ -244,12 +258,13 @@ def main(argv):
         print('Usage: game_check.py GAME_DIR | --texture-pack GAME_DIR [CACHE]', file=sys.stderr)
         return 2
     game = Path(argv[1])
-    files = sorted((game / 'dvdroot_ps4').rglob('*.dcx'))
+    files = sorted(((relative, path) for relative, path in game_files.GameFiles(game).walk('dvdroot_ps4')
+                    if relative.suffix.casefold() == '.dcx'), key=lambda item: item[0].as_posix())
     broken = []
-    for number, path in enumerate(files, 1):
+    for number, (relative, path) in enumerate(files, 1):
         if dcx_broken(path):
-            broken.append(path)
-            print(f'damaged: {path.relative_to(game)}')
+            broken.append(relative)
+            print(f'damaged: {relative.as_posix()}')
         if number % 1000 == 0:
             print(f'{number} of {len(files)} checked', file=sys.stderr)
     print(f'{len(broken)} of {len(files)} .dcx files do not unpack')

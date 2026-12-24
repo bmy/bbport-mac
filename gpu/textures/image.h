@@ -234,6 +234,9 @@ struct Image {
     u64 hash{};
     u64 corner_hash{}; ///< bbport: diagnostics (TextureCache::RefreshImage)
     u32 uploads{};     ///< bbport: BB_IMAGE_TRACE
+    /// A GPU-written image's guest bytes when it became MaybeCpuDirty (its pages given up): the
+    /// collector compares them before it writes the GPU's data back (TextureCache::KeepsGpuData).
+    u64 maybe_dirty_hash{};
 
 private:
     static Common::IncrementalIdProvider<u64> next_uid;

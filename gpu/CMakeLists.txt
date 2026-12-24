@@ -371,6 +371,16 @@ target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic
     tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
 if (NOT WIN32 AND NOT APPLE) # bbport (macOS): no X11 there
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
+    # SPIRV-Tools: the Vulkan 1.1 validator for the v2 translator (shadow mode and spirv-check).
+    # The Windows cross-build has no target-architecture package and skips it: ValidationAvailable
+    # is then false and the shadow counts generated modules as unchecked, not valid.
+    pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)
+    if (SPIRV_TOOLS_FOUND)
+        target_link_libraries(bbgpu PRIVATE PkgConfig::SPIRV_TOOLS)
+        target_compile_definitions(bbgpu PRIVATE BB_HAVE_SPIRV_TOOLS=1)
+    else()
+        message(STATUS "v2 validation: off (SPIRV-Tools missing); shadow counts modules unchecked")
+    endif()
 endif()
 
 # Windows: the runtime (src/, C) and this library in one bb-probe.exe (on Linux build.sh links the
@@ -431,9 +441,13 @@ target_include_directories(fx-init-clear-test PRIVATE . shim)
 add_executable(effect-flags-test EXCLUDE_FROM_ALL ../tests/test_effect_flags.cpp)
 target_compile_options(effect-flags-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(effect-flags-test PRIVATE shim)
+# Guest memory types (integrated GPUs) and the mirror budget: pure functions, no Vulkan device.
+add_executable(guest-memory-type-test EXCLUDE_FROM_ALL ../tests/test_guest_memory_type.cpp)
+target_compile_options(guest-memory-type-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(guest-memory-type-test PRIVATE . ../tests)
 add_executable(settings-test EXCLUDE_FROM_ALL ../tests/test_settings.cpp shim/bbport_settings.cpp)
 target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(settings-test PRIVATE .. shim)
+target_include_directories(settings-test PRIVATE . .. shim)
 
 # The clip-space matrices DLSS Frame Generation gets (upscale/camera_matrices.h): no GPU.
 add_executable(camera-matrices-test EXCLUDE_FROM_ALL ../tests/test_camera_matrices.cpp)
@@ -481,7 +495,7 @@ target_link_libraries(image-spares-test PRIVATE Vulkan::Headers GPUOpen::VulkanM
 # bbport: FSR 4 benchmark outside the game (tools/fsr4_bench.cpp): ninja -C out/gpu fsr4-bench.
 add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_support.cpp
     shim/bbport_settings.cpp)
-target_include_directories(upscaler-support-test PRIVATE shim)
+target_include_directories(upscaler-support-test PRIVATE . shim)
 target_compile_options(upscaler-support-test PRIVATE -UNDEBUG)
 
 add_executable(fsr4-bench EXCLUDE_FROM_ALL tools/fsr4_bench.cpp
@@ -531,3 +545,32 @@ add_executable(srt-walker-fault-test EXCLUDE_FROM_ALL ../tests/test_srt_walker_f
 target_include_directories(srt-walker-fault-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include third_party/half/include)
 target_compile_options(srt-walker-fault-test PRIVATE -UNDEBUG -Wall -Wextra)
 target_link_libraries(srt-walker-fault-test PRIVATE bbgpu)
+
+# The game's shader archives (PSARC/TTDAT) and the corpus scanner used by the v2 tools.
+add_executable(shader-scan-test EXCLUDE_FROM_ALL ../tests/test_shader_scan.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_compile_options(shader-scan-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(shader-scan-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_link_libraries(shader-scan-test PRIVATE bbgpu miniz::miniz)
+
+# The v2 translator on synthetic programs: CFG, IR, plan, SPIR-V and the validator.
+add_executable(gcn-spirv-test EXCLUDE_FROM_ALL ../tests/test_gcn_spirv.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_compile_options(gcn-spirv-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(gcn-spirv-test PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_link_libraries(gcn-spirv-test PRIVATE bbgpu)
+if (SPIRV_TOOLS_FOUND)
+    target_link_libraries(gcn-spirv-test PRIVATE PkgConfig::SPIRV_TOOLS)
+    target_compile_definitions(gcn-spirv-test PRIVATE BB_HAVE_SPIRV_TOOLS=1)
+endif()
+
+# The v2 SPIR-V generator on the whole corpus: generate and validate every module (no GPU).
+add_executable(spirv-check EXCLUDE_FROM_ALL ../tools/spirv_check.cpp
+    ../tests/test_gpu_runtime_stubs.cpp)
+target_compile_options(spirv-check PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(spirv-check PRIVATE . shim ${SHADER_INCLUDE} third_party/gcn/include)
+target_link_libraries(spirv-check PRIVATE bbgpu)
+if (SPIRV_TOOLS_FOUND)
+    target_link_libraries(spirv-check PRIVATE PkgConfig::SPIRV_TOOLS)
+    target_compile_definitions(spirv-check PRIVATE BB_HAVE_SPIRV_TOOLS=1)
+endif()

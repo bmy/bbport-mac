@@ -519,7 +519,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // around it, to see what they cost.
     const bool skip_barriers = BbToggle::Experiment(128) && Game::BufferCopyShader() != 0 &&
                                cs.pgm_hash == Game::BufferCopyShader();
-    if (needs_barrier && !skip_barriers) {
+    if (draw_bindings.needs_barrier && !skip_barriers) {
         runtime.FlushBarriers();
     }
 
@@ -528,8 +528,25 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // BB_DISPATCH_LOG=1 (diagnostics): the shape of each kind of real compute dispatch, once: the
     // buffers (size, formatted, written), the groups, and what the image clear detector thinks.
     {
-        static const bool log = bb_env_on("BB_DISPATCH_LOG");
-        if (log) {
+        // =hash: only that shader's dispatches, each of its first 40 with its barrier.
+        static const char* const log_env = bb_env("BB_DISPATCH_LOG");
+        static const u64 log_only = log_env ? std::strtoull(log_env, nullptr, 16) : 0;
+        static const bool log = log_env && (log_only > 1 || bb_env_on("BB_DISPATCH_LOG"));
+        if (log && log_only > 1) {
+            static u32 told_one = 0;
+            if (cs.pgm_hash == log_only && told_one++ < 40) {
+                std::string line;
+                for (const auto& b : cs.buffers) {
+                    const auto sharp = b.GetSharp(cs);
+                    line += fmt::format(" [{}{} {:#x}+{}]", b.is_formatted ? "F" : "R",
+                                        b.is_written ? "W" : "r", sharp.base_address,
+                                        sharp.GetSize());
+                }
+                std::printf("Dispatch %016llx x%u y%u z%u barrier %d:%s\n",
+                            (unsigned long long)cs.pgm_hash, cs_program.dim_x, cs_program.dim_y,
+                            cs_program.dim_z, int(draw_bindings.needs_barrier && !skip_barriers), line.c_str());
+            }
+        } else if (log) {
             static std::mutex mutex;
             static std::set<std::string> told;
             std::string key = fmt::format("{:016x} x{} y{} z{}", cs.pgm_hash, cs_program.dim_x,
@@ -556,8 +573,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             }
         }
     }
-    pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
-                            {buffer_infos.data(), buffer_infos.size()});
+    pipeline->BindResources(draw_bindings.set_writes, draw_bindings.push_data, {draw_bindings.image_infos.data(), draw_bindings.image_infos.size()},
+                            {draw_bindings.buffer_infos.data(), draw_bindings.buffer_infos.size()});
 
     const vk::Pipeline handle = pipeline->Handle();
     const u32 dim_x = kept_groups ? kept_groups : cs_program.dim_x;
@@ -580,7 +597,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     });
 
     if (skip_barriers) {
-        bound_buffers.clear(); // no write marks: the draws after it wait for nothing
+        draw_bindings.bound_buffers.clear(); // no write marks: the draws after it wait for nothing
     }
     paged_writes_known = writes_known;
     ResetBindings(true);
@@ -620,9 +637,9 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         return;
     }
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address, size, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
+    draw_bindings.needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
 
-    if (needs_barrier) {
+    if (draw_bindings.needs_barrier) {
         runtime.FlushBarriers();
     }
 
@@ -637,8 +654,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         }
         std::tie(args, args_offset) = indirect_guard->CheckArgs(*buffer, base);
     }
-    pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
-                            {buffer_infos.data(), buffer_infos.size()});
+    pipeline->BindResources(draw_bindings.set_writes, draw_bindings.push_data, {draw_bindings.image_infos.data(), draw_bindings.image_infos.size()},
+                            {draw_bindings.buffer_infos.data(), draw_bindings.buffer_infos.size()});
 
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer raw_args = buffer->Handle();

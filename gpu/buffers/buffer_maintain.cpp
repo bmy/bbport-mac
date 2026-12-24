@@ -30,6 +30,7 @@
 #include "cp/command_processor.h"
 #include "buffers/buffer.h"
 #include "buffers/buffer_cache.h"
+#include "buffers/vram_pressure.h"
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "vulkan/instance.h"
@@ -383,35 +384,41 @@ void BufferCache::UnmapInPlace(VAddr addr, u64 size) {
 
 void BufferCache::Maintain() {
     maintained_epoch = packet_epoch;
-#ifdef __APPLE__
-    // bbport (macOS): a heap's pieces given back 3 s ago go once the GPU is also past what was
-    // recorded until then (the Metal frame path's queue has stalled for seconds; memory freed
-    // under queued work leaves the residency set: a GPU fault). One batch at a time:
-    // DestroyRetiredChunks frees all RetiredChunks handed out. The tick is taken at the 3 s
-    // point, not at the give-back (FreeChunk runs on the runtime's thread, no scheduler): later,
-    // so it covers the earlier one.
-    static std::vector<std::uint32_t> retired_waiting;
-    static u64 retired_tick = 0;
-    if (retired_waiting.empty()) {
-        retired_waiting = BbGuestMemory::RetiredChunks();
-        retired_tick = scheduler.CurrentTick();
-    }
-    if (!retired_waiting.empty() && scheduler.IsFree(retired_tick)) {
-        for (const std::uint32_t index : retired_waiting) {
-            chunk_buffers[index % chunk_buffers.size()].reset();
+    // An allocation was out of VRAM: copies not bound recently go back in place now, on the
+    // thread that records (LayerYieldToImages may record the copies), not in the allocator; at
+    // most once a second while the failure is fresh.
+    if (LayerMode()) {
+        const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+        static u32 last_yield = ~0u;
+        if (now != last_yield && (VramPressure::RecentlyExhausted() ||
+                                  VramPressure::TakeYieldRequest())) {
+            last_yield = now;
+            std::erase_if(layer_retired, [&](auto& retired) {
+                if (!scheduler.GetWorkSemaphore()->IsFree(retired.second)) {
+                    return false;
+                }
+                LayerReleaseMirror(std::move(retired.first));
+                return true;
+            });
+            LayerDrainMirrorFrees();
+            LayerYieldToImages(now);
         }
-        BbGuestMemory::DestroyRetiredChunks();
-        retired_waiting.clear();
     }
-#else
-    // A heap's pieces given back 3 s ago: their chunk buffers go, then their memory.
+    // A heap's pieces given back 3 s ago: their chunk buffers go, then their memory, once the
+    // GPU finished what was recorded so far (the time alone guaranteed nothing). bbport (macOS):
+    // this replaces the Metal work's own tick wait (the Metal frame path's queue can stall for
+    // seconds; memory freed under queued work leaves the residency set: a GPU fault).
     if (const auto retired = BbGuestMemory::RetiredChunks(); !retired.empty()) {
+        std::vector<std::unique_ptr<Buffer>> buffers;
         for (const std::uint32_t index : retired) {
-            chunk_buffers[index % chunk_buffers.size()].reset();
+            buffers.push_back(std::move(chunk_buffers[index % chunk_buffers.size()]));
         }
-        BbGuestMemory::DestroyRetiredChunks();
+        scheduler.DeferOperation(
+            [buffers = std::move(buffers), destroy = BbGuestMemory::TakeDroppedChunks()]() mutable {
+                buffers.clear();
+                destroy();
+            });
     }
-#endif
     if (VramTrapsEnabled()) {
         ReportVramTraps();
     }

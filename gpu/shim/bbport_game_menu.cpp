@@ -37,6 +37,9 @@ using u64 = std::uint64_t;
 // The game's menu code (eboot 1.09 vaddrs; found from the System menu builder 0x1bb3ad0).
 constexpr u64 MsgLookup = 0xf6f340;      ///< (repository, table, category, id) -> UTF-16 text
 constexpr u64 AddPageItem = 0x1b4e2a0;   ///< (menu, name+help texts, page factory, out)
+/// (menu, name+help texts, page factory, arg): the Exit Game row, which does not go through
+/// AddPageItem (the System menu builder 0x1bb4313-0x1bb436d).
+constexpr u64 AddExitPageItem = 0x1b4c9a0;
 constexpr u64 MakeText = 0x1ae8cc0;      ///< (out 0x40 bytes, category, id): a text entry
 constexpr u64 FactoryToFunction = 0x1b6ed90; ///< ({vtable, fn}, out std::function) -> its __f_
 constexpr u64 CreatePage = 0x1bb4c70;    ///< (out, arg, content std::function): an options page
@@ -69,20 +72,27 @@ constexpr std::size_t RowDefault = 0x3d4;
 constexpr u64 FactoryVtable = 0x533d120; ///< a System item's {vtable, page factory fn}
 constexpr u64 ContentVtable = 0x5343880; ///< an options page's {vtable, content fn}
 /// The option page layout (optionsetting.gfx) the port's pages use, by name: its title's text
-/// id and its rows. ControllSetting stacked its six rows upwards, and a row's pop-up list showed
-/// the rows below through it: the runtime gives the game a copy with them stacked downwards, as
-/// the game's own pop-up rows have them (src/runtime_file.c, menu_layout_file).
+/// id and its rows. ControllSetting stacks its rows upwards, and a row's pop-up list showed the
+/// rows below through it: the runtime gives the game a copy with them stacked downwards, as the
+/// game's own pop-up rows have them (src/runtime_file.c, menu_layout_file). The layout has Item_0_0
+/// .. Item_6_0 (seven rows); a page uses as many as it needs (Page::row_limit).
 struct Layout {
     u64 name;
     u32 title, subtitle; ///< StaticText ids in the layout (0: none)
     std::size_t rows;
 };
-constexpr Layout ControlsLayout{0x4934065, 113020, 0, 6}; // "ControllSetting"
+// The same "ControllSetting" layout: its seven Item_0_0 .. Item_6_0 slots (Display), and the six
+// rows the effects page fills.
+constexpr Layout ControlsLayout{0x4934065, 113020, 0, 6};
+constexpr Layout DisplayLayout{0x4934065, 113020, 0, 7};
 constexpr u32 TextName = 0xc8, TextHelp = 0xc9; // SP_menu text / SP_one-line help
-constexpr u32 ScreenSoundItem = 110001;         // "Screen/Sound" in the System menu: ours follow it
+constexpr u32 ScreenSoundItem = 110001;         // "Environment" in the System menu: our pages follow it
+constexpr u32 ExitGameItem = 110004;            // "Exit Game" in the System menu (#388)
 
 const u8 MsgLookupPrologue[] = {0x89, 0xf0, 0x48, 0x8b, 0x77, 0x08, 0x48, 0x8b, 0x34, 0xc6};
 const u8 AddPageItemPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+const u8 AddExitPageItemPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57,
+                                      0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
 const u8 RowInputPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
 
 u64 image_base = 0;
@@ -277,7 +287,8 @@ struct Row {
 struct Page {
     u32 name, help;
     const Layout* layout;
-    std::vector<Row> rows; ///< at most the layout's
+    std::size_t row_limit; ///< rows this page fills (at most the layout's)
+    std::vector<Row> rows;
 };
 std::vector<Page> pages;
 // "Exit to desktop" in the System menu (the title screen's too): a Quit Game to the desktop, as PC
@@ -288,12 +299,17 @@ void DefineTexts() {
     const u32 off = AddText("Off", "Выкл"), on = AddText("On", "Вкл");
     const std::vector<u32> toggle = {off, on};
     const auto page = [](const char* en, const char* ru, const char* help_en, const char* help_ru,
-                         const Layout& layout) {
+                         const Layout& layout, std::size_t row_limit) {
         const u32 name = AddText(en, ru);
-        pages.push_back({name, AddText(help_en, help_ru), &layout, {}});
+        pages.push_back({name, AddText(help_en, help_ru), &layout,
+                         std::min(row_limit, layout.rows), {}});
     };
     const auto row = [](Field f, const char* en, const char* ru, const char* help_en,
                         const char* help_ru, std::vector<u32> choices, Kind kind = Kind::List) {
+        if (pages.back().rows.size() >= pages.back().row_limit) {
+            std::fprintf(stderr, "Game menu: no row slot left for \"%s\"\n", en);
+            return;
+        }
         if (kind == Kind::List && choices.size() == 2) {
             kind = Kind::Toggle; // left/right in place, as the game's own on/off rows
         }
@@ -301,12 +317,13 @@ void DefineTexts() {
             {f, AddText(en, ru), AddText(help_en, help_ru), std::move(choices), kind});
     };
 
-    // Two pages of the ControllSetting layout's six rows (the game's other layouts are fixed
-    // forms): the picture, then the game's effects. Choices are the game's pop-up rows
-    // (SelectRow). The other patches (intros, the free camera, the debug menu), the game's own AA
-    // and the FPS counter are in the overlay menu and the launcher.
+    // Two pages of the ControllSetting layout (the game's other layouts are fixed forms): the
+    // picture, then the game's effects. Display fills all seven item slots (Item_0_0 .. Item_6_0;
+    // texture quality is the seventh); the effects page keeps its six rows. Choices are the game's
+    // pop-up rows (SelectRow). The other patches (intros, the free camera, the debug menu), the
+    // game's own AA and the FPS counter are in the overlay menu and the launcher.
     page("Display", "Изображение", "Aspect ratio, resolution, upscaler and detail (bbport)",
-         "Соотношение сторон, разрешение, апскейлер и детализация (bbport)", ControlsLayout);
+         "Соотношение сторон, разрешение, апскейлер и детализация (bbport)", DisplayLayout, 7);
     row(Aspect, "Aspect ratio", "Соотношение сторон",
         "Of the final frame: wider sees more to the sides, the UI keeps to the screen edges",
         "Готового кадра: шире - больше видно по бокам, интерфейс у краёв экрана",
@@ -326,7 +343,7 @@ void DefineTexts() {
     }
     row(Upscaler, "Upscaler", "Апскейлер", "Temporal upscaler and anti-aliasing",
         "Временной апскейлер и сглаживание",
-        {off, AddText("FSR 3.1", "FSR 3.1"), AddText("FSR 4", "FSR 4"), AddText("FSR 4.1.1", "FSR 4.1.1"),
+        {off, AddText("FSR 3.1", "FSR 3.1"), AddText("FSR 4", "FSR 4"), AddText("FSR 4.1.x", "FSR 4.1.x"),
          AddText("TAA", "TAA"), AddText("DLSS", "DLSS"), AddText("FSR 1", "FSR 1"),
          AddText("FSR 4 (AMD DLL)", "FSR 4 (DLL AMD)"), AddText("MetalFX", "MetalFX")},
         Kind::Select);
@@ -355,7 +372,7 @@ void DefineTexts() {
         Kind::Select);
 
     page("Effects", "Эффекты", "The game's effects (bbport): aberration and DoF at once, the rest at the next load",
-         "Эффекты игры (bbport): аберрация и DoF сразу, остальные — со следующей загрузки", ControlsLayout);
+         "Эффекты игры (bbport): аберрация и DoF сразу, остальные — со следующей загрузки", ControlsLayout, 6);
 
     // Short names for the game's narrow name column (BbSettings::Effects order); the help line
     // has the details.
@@ -391,7 +408,7 @@ void DefineTexts() {
         for (const Short& s : shorts) {
             if (std::strcmp(s.key, effect.key) == 0) name = &s;
         }
-        if ((name && !name->graphics) || pages.back().rows.size() == pages.back().layout->rows) {
+        if ((name && !name->graphics) || pages.back().rows.size() >= pages.back().row_limit) {
             continue; // the overlay menu and the launcher have it
         }
         // A new effect without a short name: its full label.
@@ -619,9 +636,12 @@ u64 PS4_SYSV_ABI RowInputHook(u8* row, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, d
 
 using LookupFn = const char16_t* (PS4_SYSV_ABI*)(void*, u32, u32, u32);
 using AddFn = void* (PS4_SYSV_ABI*)(void*, void*, void*, void*);
+using AddExitFn = void* (PS4_SYSV_ABI*)(void*, void*, void*, u64);
 LookupFn lookup_original = nullptr;
 AddFn add_original = nullptr;
+AddExitFn add_exit_original = nullptr;
 std::atomic<const void*> screen_sound_text{nullptr};
+std::atomic<const void*> exit_game_text{nullptr};
 
 const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 category, u32 id) {
     if (OurText(id)) {
@@ -696,6 +716,9 @@ const char16_t* PS4_SYSV_ABI LookupHook(void* repository, u32 table, u32 categor
         }
         game_language = cyrillic ? GameLanguage::Russian : GameLanguage::English;
     }
+    if (category == TextName && id == ExitGameItem && text) {
+        exit_game_text = text; // #388: the port's Exit to desktop goes after this row
+    }
     return text;
 }
 
@@ -717,14 +740,26 @@ void AddItem(void* menu, u32 name, u32 help, void* factory) {
 
 void* PS4_SYSV_ABI AddHook(void* menu, void* pair, void* function, void* out) {
     void* result = add_original(menu, pair, function, out);
-    const void* screen_sound = screen_sound_text.load();
-    if (screen_sound && *reinterpret_cast<const void* const*>(pair) == screen_sound) {
+    const void* name = *reinterpret_cast<const void* const*>(pair);
+    if (const void* screen_sound = screen_sound_text.load(); screen_sound && name == screen_sound) {
         for (std::size_t i = 0; i < pages.size() && i < MaxPages; ++i) {
             AddItem(menu, pages[i].name, pages[i].help, factories[i]);
         }
-        if (exit_name) {
-            AddItem(menu, exit_name, exit_help, reinterpret_cast<void*>(&QuitFactory));
+    }
+    return result;
+}
+
+/// Exit Game is built by its own function (not AddPageItem): after it adds the row to `menu`,
+/// the port's quit goes into the same list, right after it (#388).
+void* PS4_SYSV_ABI AddExitHook(void* menu, void* pair, void* function, u64 arg) {
+    void* result = add_exit_original(menu, pair, function, arg);
+    const void* name = *reinterpret_cast<const void* const*>(pair);
+    if (const void* exit_game = exit_game_text.load(); exit_name && exit_game && name == exit_game) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) {
+            std::printf("Game menu: the port's Exit to desktop follows Exit Game\n");
         }
+        AddItem(menu, exit_name, exit_help, reinterpret_cast<void*>(&QuitFactory));
     }
     return result;
 }
@@ -800,12 +835,14 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         default_bytes[f] = u8(default_values[f]);
     }
     u8* cursor = stubs;
-    // The lookup first: the menu hook only acts once it has seen the Screen/Sound text.
+    // The lookup first: the menu hooks only act once they have seen the game's texts.
     const bool ok =
         Detour(image, MsgLookup, MsgLookupPrologue, sizeof(MsgLookupPrologue),
                reinterpret_cast<void*>(&LookupHook), reinterpret_cast<void**>(&lookup_original), cursor) &&
         Detour(image, AddPageItem, AddPageItemPrologue, sizeof(AddPageItemPrologue),
                reinterpret_cast<void*>(&AddHook), reinterpret_cast<void**>(&add_original), cursor) &&
+        Detour(image, AddExitPageItem, AddExitPageItemPrologue, sizeof(AddExitPageItemPrologue),
+               reinterpret_cast<void*>(&AddExitHook), reinterpret_cast<void**>(&add_exit_original), cursor) &&
         Detour(image, RowInput, RowInputPrologue, sizeof(RowInputPrologue),
                reinterpret_cast<void*>(&RowInputHook), reinterpret_cast<void**>(&row_input_original), cursor);
     mprotect(stubs, page, PROT_READ | PROT_EXEC);

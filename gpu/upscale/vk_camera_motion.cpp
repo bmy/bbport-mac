@@ -3,6 +3,7 @@
 #include "upscale/vk_camera_motion.h"
 #include "shim/bb_env.h"
 #include "upscale/camera_matrices.h"
+#include "upscale/motion_history.h"
 
 #include <chrono>
 #include <cmath>
@@ -431,6 +432,27 @@ void CameraMotion::CommitFrameCamera() {
     previous = current;
     current = pass_camera;
     committed = true;
+    // A cut (a cutscene's next shot): the upscaler drops its history on this frame (FSR guides,
+    // "Camera jump cuts"). Based on CharlExMachina/pera-bloodborne@b5d7ae51 by Carlos Eduardo
+    // Pérez Villanueva (GPL-2.0-or-later).
+    static const std::array<float, 2> cut_at = [] {
+        std::array<float, 2> at{2.0f, 45.0f};
+        if (const char* env = bb_env("BB_CAMERA_CUT")) {
+            if (std::sscanf(env, "%f,%f", &at[0], &at[1]) < 1 || at[0] <= 0.0f) at = {};
+        }
+        return at;
+    }();
+    cut = false;
+    if (previous.valid && current.valid && cut_at[0] > 0.0f) {
+        const auto step = Motion::MeasureCameraStep(previous.inv_view, current.inv_view);
+        cut = Motion::IsCameraCut(step, cut_at[0], cut_at[1]);
+        static u64 cuts = 0;
+        if (cut && (++cuts <= 3 || (cuts & (cuts - 1)) == 0)) {
+            std::printf("Camera motion: camera cut (moved %.2f, turned %.1f degrees), upscaler "
+                        "history reset (%llu so far)\n",
+                        step.moved, step.turned, static_cast<unsigned long long>(cuts));
+        }
+    }
     // BB_CAMLOG=1 (diagnostics, #325): the camera's yaw from the view matrix, when it changes.
     static const bool camlog = bb_env("BB_CAMLOG") != nullptr;
     if (camlog && current.valid) {
@@ -468,6 +490,7 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
     frame_has_camera = false;
     pass_has_camera = false;
     committed = false;
+    cut = false;
     frame_gbuffer_passes = 0;
     depth_id = {};
     frame_depth_area = 0;

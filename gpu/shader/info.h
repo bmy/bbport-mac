@@ -256,16 +256,17 @@ struct Info : InfoPersistent {
         u32 mask = ud_mask.mask;
         while (mask) {
             const u32 index = std::countr_zero(mask);
-            ASSERT(bnd.user_data < NUM_USER_DATA_REGS && index < NUM_USER_DATA_REGS);
+            const u32 slot = Backend::TakeSlot(bnd.user_data);
+            ASSERT(slot < NUM_USER_DATA_REGS && index < NUM_USER_DATA_REGS);
             mask &= ~(1U << index);
-            push.ud_regs[bnd.user_data++] = ud[index];
+            push.ud_regs[slot] = ud[index];
         }
     }
 
     void AddBindings(Backend::Bindings& bnd) const {
-        bnd.buffer += buffers.size();
+        Backend::SkipSlots(bnd.buffer, u32(buffers.size()));
         bnd.unified += buffers.size() + images.size() + samplers.size();
-        bnd.user_data += ud_mask.NumRegs();
+        Backend::SkipSlots(bnd.user_data, ud_mask.NumRegs());
     }
 
     /// The flat user data for the current draw: the registers, then what the SRT walker copies.

@@ -19,6 +19,7 @@
 #include "gcn/regs_targets.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/profile.h"
+#include "render/shader_v2.h"
 #include "shader/runtime_info.h"
 #include "vulkan/vk_common.h"
 
@@ -75,6 +76,18 @@ public:
         return *stages[u32(stage)];
     }
 
+    /// BB_SHADER_V2=on: the stages whose descriptors are the v2 layout (Plan slots and the
+    /// user-data SSBO) rather than the old backend's fixed bindings.
+    [[nodiscard]] u32 V2Stages() const noexcept {
+        return v2_stages;
+    }
+
+    /// The draw-time descriptor sources of a v2 stage (empty for a stage on the old path).
+    [[nodiscard]] std::span<const ShaderV2::DescriptorBinding> V2Descriptors(
+        u32 sw_stage) const noexcept {
+        return v2_descriptors[sw_stage];
+    }
+
     bool IsCompute() const {
         return is_compute;
     }
@@ -106,6 +119,8 @@ protected:
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;
+    u32 v2_stages = 0; ///< stages bound to v2 modules (GraphicsPipelineKey::v2_stages)
+    std::array<std::vector<ShaderV2::DescriptorBinding>, Shader::MaxStageTypes> v2_descriptors;
 };
 
 struct ComputePipelineKey {
@@ -131,7 +146,8 @@ public:
     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
                     ComputePipelineKey compute_key, const Shader::Info& info,
-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
+                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
+                    const std::vector<ShaderV2::DescriptorBinding>* v2_descriptors = nullptr);
     ~ComputePipeline() override;
 
 private:
@@ -154,6 +170,9 @@ struct GraphicsPipelineKey {
     std::array<u8, Gcn::NUM_COLOR_BUFFERS> color_samples;
     u32 mrt_mask;
     u32 motion_vectors = 0;
+    /// BB_SHADER_V2=on: the stages bound to v2 modules (Bit of Shader::SwStage). Such a pipeline
+    /// is never written to the cache: its modules live in memory only.
+    u32 v2_stages = 0;
     struct {
         Gcn::DepthBuffer::ZFormat z_format : 2;
         Gcn::DepthBuffer::StencilFormat stencil_format : 1;
@@ -192,6 +211,10 @@ public:
         std::vector<u32> tcs{};
         std::vector<u32> tes{};
         std::vector<u32> fragment{};
+        /// BB_SHADER_V2: per v2 stage, the old permutation hash (ShaderMeta) its selection came
+        /// from. The module is keyed by the v2 stage hash; preloading needs the old program for
+        /// the rasterizer's fetch/vertex-input state.
+        std::array<u64, MaxShaderStages> v2_backing{};
 
         void Serialize(Serialization::Archive& ar) const;
         bool Deserialize(Serialization::Archive& ar);
@@ -204,7 +227,9 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading);
+                     bool preloading,
+                     std::array<const std::vector<ShaderV2::DescriptorBinding>*,
+                                MaxShaderStages> v2_descriptors = {});
     ~GraphicsPipeline() override;
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {

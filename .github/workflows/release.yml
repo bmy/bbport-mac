@@ -211,7 +211,7 @@ jobs:
             # The dependencies' logs (kept with their cache, appended to): only one that ends in a
             # stop, its last lines (a failed clone says "fatal:", not "error").
             [[ $log == */setup.log ]] && ! tail -40 "$log" | grep -q 'STOP:' && continue
-            [[ $log == */gpu-configure.log ]] && ! grep -q 'configure failed' out/build.log 2>/dev/null && continue
+            [[ $log == */gpu-configure.log ]] && ! grep -q 'GPU library configure failed' out/build.log 2>/dev/null && continue
             { [[ $log == *errors.txt ]] && cat "$log" ||
               { [[ $log == */package.log || $log == */setup.log || $log == */build.log ||
                    $log == */gpu-configure.log ]] && tail -80 "$log" || grep -E 'error' "$log"; }; } | head -640 |

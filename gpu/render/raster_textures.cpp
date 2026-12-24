@@ -324,7 +324,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     // format's view, or a feedback loop with a target of this draw) are upgraded before any
     // binding takes a view, so that no binding of the stage holds a view of a replaced backing.
     // (The helper never gets such stages: TexturesBindableOnHelper.)
-    if (instance.IsCompressibleImages() && !pipeline_is_compute) {
+    if (instance.IsCompressibleImages() && !draw_bindings.pipeline_is_compute) {
         // First which targets are in a feedback loop, over every binding: each binding of
         // such an image takes the loop's layout (one sampled elsewhere would otherwise have
         // its range in another layout than its descriptor says).
@@ -548,7 +548,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // bbport (macOS): with compressible images a target of this draw sampled at another
             // mip or layer is no feedback loop (each range in its own layout).
             auto transit_binding = binding;
-            if (binding.is_target && instance.IsCompressibleImages() && !pipeline_is_compute) {
+            if (binding.is_target && instance.IsCompressibleImages() && !draw_bindings.pipeline_is_compute) {
                 // (An image found again above, after a rebind, is checked here.)
                 if (OverlapsTarget(image_id, desc.view_info.range)) {
                     image.binding.feedback = 1u;

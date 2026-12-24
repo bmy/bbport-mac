@@ -13,6 +13,7 @@
 #include "render/pipeline_cache.h"
 #ifdef __APPLE__
 #include "render/gcn_to_vk.h" // bbport (macOS): the vertex formats
+#include "vulkan/instance.h"  // bbport (macOS): IsVertexInputDynamicState
 #endif
 #include "shader/backend/bindings.h"
 #include "shim/bb_env.h"

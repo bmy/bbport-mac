@@ -63,6 +63,8 @@ cmake -S gpu -B out/gpu-arm64 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     { tail -40 out/gpu-arm64-configure.log >&2; echo "STOP: configure failed (out/gpu-arm64-configure.log)" >&2; exit 1; }
 if ! ninja -C out/gpu-arm64 -k 0 -j "$JOBS" bbgpu bb-gpu > out/gpu-arm64-build.log 2>&1; then
     grep -A1 -E ': (fatal )?error:' out/gpu-arm64-build.log | grep -v '^--$' | awk '!seen[$0]++' > out/gpu-arm64-errors.txt
+    # The linker's own messages (duplicate or undefined symbols): the lines that name them.
+    grep -B1 -A6 -E '^ld: |^duplicate symbol|^Undefined symbols' out/gpu-arm64-build.log | grep -v '^--$' | head -120 >> out/gpu-arm64-errors.txt || true
     head -80 out/gpu-arm64-errors.txt >&2
     echo "STOP: arm64 GPU library build failed: $(grep -cE ': (fatal )?error:' out/gpu-arm64-errors.txt) distinct errors" \
          "(all in out/gpu-arm64-errors.txt, full log out/gpu-arm64-build.log)" >&2

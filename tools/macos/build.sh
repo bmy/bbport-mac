@@ -73,6 +73,8 @@ if [[ -z ${BB_SKIP_GPU:-} ]]; then
     if ! ninja -C out/gpu -k 0 -j "$JOBS" bbgpu > out/gpu-build.log 2>&1; then
         # Each distinct error once, with the line after it (usually the template/include context).
         grep -A1 -E ': (fatal )?error:' out/gpu-build.log | grep -v '^--$' | awk '!seen[$0]++' > out/gpu-errors.txt
+        # The linker's own messages (duplicate or undefined symbols): the lines that name them.
+        grep -B1 -A6 -E '^ld: |^duplicate symbol|^Undefined symbols' out/gpu-build.log | grep -v '^--$' | head -120 >> out/gpu-errors.txt || true
         head -80 out/gpu-errors.txt >&2
         echo "STOP: GPU library build failed: $(grep -cE ': (fatal )?error:' out/gpu-errors.txt) distinct errors" \
              "(all in out/gpu-errors.txt, full log out/gpu-build.log)" >&2

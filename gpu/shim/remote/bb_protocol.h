@@ -11,7 +11,7 @@
 
 namespace BbRemote {
 
-inline constexpr std::uint32_t ProtocolVersion = 12;
+inline constexpr std::uint32_t ProtocolVersion = 13; // 13: MsgGenerationFrames
 
 enum Msg : std::uint32_t {
     // ---- game process -> GPU process ----
@@ -92,6 +92,9 @@ enum Msg : std::uint32_t {
     /// call on ControlBlock::protect: ChunkArgs -> ResultReply (runtime_memory_note_pinned)
     MsgNotePinned = 116,
     MsgGameSettings = 117,  ///< GameSettingsArgs: settings the game's code reads (the menu's)
+    /// ValueArgs: BbFrameRate::SetGenerationFrames (frames generated per game frame: the pacer
+    /// runs the game at the limit over that plus one)
+    MsgGenerationFrames = 118,
 };
 
 /// Sizes of the guest structures carried as raw bytes (checked against the real types).

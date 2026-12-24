@@ -408,10 +408,12 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
     // (stale, not damaged) when it has none now: BB_GEOMETRY_SHADERS=0, or a branch on a driver
     // without geometry shaders. Building it there is invalid; the driver's rejection wiped the
     // whole cache.
+#ifdef __APPLE__
     if (sel.graphics_key.stage_hashes[static_cast<u32>(Shader::SwStage::Geometry)] &&
         !instance.IsGeometryStageSupported()) {
         return false;
     }
+#endif
 
     // A v2 pipeline is only usable when this run has the translator on and the modules loaded;
     // a run without it leaves the entry to the runs that have them (the cache holds both).

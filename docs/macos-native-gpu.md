@@ -268,6 +268,10 @@ KosmicKrisp its own shader cache.
   The game's own System menu runs in the game process as before (`MsgSettingsChanged`).
 - The live frame rate limit (F3, the settings menu): `MsgFrameLimit` to the game process, whose
   frame pacer's hooks apply it.
+- Frame generation's frames per game frame (protocol 13): `MsgGenerationFrames` to the game
+  process, whose pacer then runs the game at the limit over that plus one, as in one process.
+- The driver's pipeline cache (`driver.pcache`, in `<serial>-arm64` for bb-gpu's driver) is saved
+  by bb-gpu every 60 s and when it ends with the game (`MsgShutdown`, the parent watcher).
 - Short key taps (`runtime_pad.c` key_latch): bb-gpu's window latches key presses in the control
   block (`SharedState::key_latch`); the game process's pad takes them.
 - The FX initialization clear (the save load crash fix) submits its commands inline with

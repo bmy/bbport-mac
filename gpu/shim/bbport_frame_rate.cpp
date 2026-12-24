@@ -700,6 +700,12 @@ void SetGenerationFrames(int frames) {
     if (generation_frames.exchange(frames, std::memory_order_relaxed) == frames) {
         return;
     }
+    // bbport (macOS native GPU process): frame generation is bb-gpu's, the frame pacer's hooks
+    // the game process's (MsgGenerationFrames), as SetLimit.
+    if (BbRemote::BackActive()) {
+        BbRemote::Back::GenerationFrames(frames);
+        return;
+    }
     ApplyRate();
 }
 int Limit() {

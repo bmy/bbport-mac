@@ -46,12 +46,20 @@ VertexRange IndexedRange(std::span<const Index, Extent> indices, int32_t base_ve
 // bbport: palettes of 16-64 KiB in whole bones (24576, 49152: 512-1024 bones, seen in Central
 // Yharnam where the large beasts smeared under FSR) are LargeSkeleton: gated like small ones
 // (history only while the palette changes), since instance data of static props may look the
-// same. BB_MOTION_LARGE=0 leaves them to camera vectors as before.
+// same. BB_MOTION_LARGE=0 leaves them to camera vectors as before (the default off macOS;
+// BB_MOTION_LARGE=1 there).
 enum class BufferRole { Other, Skeleton, SmallSkeleton, LargeSkeleton };
 inline bool LargePalettesEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_MOTION_LARGE");
-        return !env || env[0] != '0';
+        if (env && *env) {
+            return env[0] != '0';
+        }
+#ifdef __APPLE__
+        return true;
+#else
+        return false;
+#endif
     }();
     return enabled;
 }

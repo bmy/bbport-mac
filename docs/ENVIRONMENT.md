@@ -224,8 +224,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_IMAGE_TRAPS` | =0: no write traps on image memory |
 | `BB_IMPORT_GRANULE_MB` | =N (2..64, default 32): lazy guest memory import granule |
 | `BB_IMPORT_OVERLAP_MB` | =N: overlap budget of lazy imports |
-| `BB_IMPORT_PARALLEL` | (Linux) =0: shader recipe import translates in one process (the old path); =1 (default): every available CPU |
-| `BB_IMPORT_THREADS` | (Linux) =N (1-16): processes translating shader recipes at start (default: available CPUs minus one, at most 12) |
+| `BB_IMPORT_PARALLEL` | (Linux, macOS) =0: shader recipe import translates in one process (the old path); =1 (default): every available CPU |
+| `BB_IMPORT_THREADS` | (Linux, macOS) =N (1-16): processes translating shader recipes at start (default: available CPUs minus one, at most 12) |
 | `BB_INDIRECT_GUARD` | =0: indirect draw and dispatch counts used as the game gives them |
 | `BB_INDIRECT_GUARD_MAX` | =N (default 4M): indirect dispatch groups allowed in all |
 | `BB_INDIRECT_GUARD_MAX_VERTICES` | =N (default 64M): indirect draws over this run nothing |
@@ -281,7 +281,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_MIRROR_POOL_MB` | =N: retired mirrors kept for new ones |
 | `BB_MIRROR_REPROMOTE_SECONDS` | =N (default 0): blocks sent back are not copied again that soon |
 | `BB_MIRROR_UNBOUND_SECONDS` | =N (0 never): blocks no binding named for N seconds leave VRAM |
-| `BB_MOTION_LARGE` | =0: large skeletons left to camera motion vectors, as before |
+| `BB_MOTION_LARGE` | =1 / =0: 16-64 KiB bone palettes gated as skeletons / left to camera motion vectors (default 1 on macOS, 0 elsewhere) |
 | `BB_MOTION_MATCH` | =order: repeated draws of one mesh find last frame's by draw order (the default off macOS), not by the nearest object |
 | `BB_MOTION_VERTICES_MI` | =N (1-8): object motion vertex buffer in Mi vertices |
 | `BB_MSL_SAFE_MATH` | =1 (macOS, Metal command path): Metal shaders compiled with safe math everywhere (default fast math, exact where the shader marks it) |

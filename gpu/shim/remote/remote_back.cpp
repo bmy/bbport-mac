@@ -65,6 +65,7 @@
 #include "remote/bb_vma_table.h"
 #include "shader/ir/passes/srt.h"
 #include "remote/bb_protocol.h"
+#include "render/driver_pcache.h"
 #include "remote/bb_remote.h"
 #include "remote/bb_trap_copy.h"
 #include "render/presenter.h"
@@ -636,6 +637,8 @@ void Handle(const Message& message, auto&& reply) {
     case MsgShutdown: {
         const ResultReply out{0, 0};
         reply(&out, sizeof(out));
+        // The game process's exit hooks save the driver's pipeline cache where the GPU is: here.
+        Vulkan::DriverPcache::SaveOnExit();
         std::fflush(stdout);
         std::_Exit(0);
     }
@@ -964,6 +967,9 @@ void WatchParent() {
             getppid() != parent) {
             std::_Exit(0);
         }
+        // The game ended (or restarts): this process's driver pipeline cache is saved first, as
+        // the game process's exit hooks do in-process (bbgpu_save_pipeline_caches).
+        Vulkan::DriverPcache::SaveOnExit();
         std::fflush(stdout);
         std::_Exit(0);
     }).detach();
@@ -1338,6 +1344,11 @@ void GameEffects(u64 mask) {
 void FrameLimit(int fps) {
     const ValueArgs args{u64(std::max(fps, 0))};
     g.channel->Send(MsgFrameLimit, &args, sizeof(args));
+}
+
+void GenerationFrames(int frames) {
+    const ValueArgs args{u64(std::max(frames, 0))};
+    g.channel->Send(MsgGenerationFrames, &args, sizeof(args));
 }
 
 void DisplayAspect(float aspect) {

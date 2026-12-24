@@ -20,12 +20,13 @@ UPnP and a connection check. The online module and its libraries are in online\ 
 to try another build of it (a newer BBSC), replace that folder.
 Mods: the launcher's Mods section (unpack each mod into its own folder in mods\, choose the load
 order) and shadPS4 XML patches for 01.09 (patches\).
-FSR 4.1.1: the port ships nothing of AMD's. In the launcher choose the FSR 4.1.1 upscaler, then
+FSR 4.1.x: the port ships nothing of AMD's. In the launcher choose the FSR 4.1.x upscaler, then
 "Build from an AMD DLL..." and pick amd_fidelityfx_upscaler_dx12.dll 4.1.x (OptiScaler and many
-games have it); a minute or two later the set is in fsr4_411\. FSR 4.1.2's models (RDNA2, Lite):
-pick the driver's amdxcffx64.dll (Adrenalin 26.10.1+, under C:\Windows\System32\DriverStore\
-FileRepository\u0*\) together with the upscaler DLL. The recording runs on vkd3d-proton and DXVK
-(tools\fsr4cap\bin, LGPL-2.1 / zlib), so any GPU with Vulkan can build the set.
+games have it); a minute or two later the set is in fsr4_411\. FSR 4.1.2's models (INT8 RDNA2,
+Lite): pick AMD's FSR SDK 2.4 amd_fidelityfx_upscaler_dx12.dll alone, or a 4.1.x DLL together
+with the driver's amdxcffx64.dll (Adrenalin 26.10.1+, under C:\Windows\System32\DriverStore\
+FileRepository\u0*\). The recording runs on vkd3d-proton and DXVK (tools\fsr4cap\bin,
+LGPL-2.1 / zlib), so any GPU with Vulkan can build the set.
 DLSS (GeForce RTX): when bin\bbport_dlss.dll and bin\nvngx_dlss.dll are in the package, choose
 DLSS in the in-game menu (Insert) or the launcher; Frame Generation needs RTX 40/50 and
 bin\nvngx_dlssg.dll.

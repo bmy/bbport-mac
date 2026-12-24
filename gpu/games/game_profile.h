@@ -44,6 +44,9 @@ struct Profile {
     /// Its hooks make the game's camera follow the output's aspect ratio (a wider output sees
     /// more to the sides). Without them an output of another shape keeps the game's 16:9 picture
     /// in its middle: drawn wider, the game's own shading (data packed per pixel column) breaks.
+    /// The v2 compute translator may take this game's dispatches. Off for a game whose modules
+    /// write wrong buffer data; BB_SHADER_V2_COMPUTE=1 still forces them for a bisection.
+    bool shader_v2_compute = true;
     bool camera_aspect = false;
     /// The game's direct memory allocations (bit i: its i-th, in order) the GPU never uses: they
     /// get no GPU memory and stay in the runtime's memfd (RAM only as the game touches them).
@@ -62,6 +65,12 @@ const Profile* Active();
 inline std::uint64_t BufferCopyShader() {
     const Profile* profile = Active();
     return profile ? profile->buffer_copy_shader : 0;
+}
+
+/// Whether the active profile lets the v2 compute translator take its dispatches.
+inline bool ShaderV2Compute() {
+    const Profile* profile = Active();
+    return profile == nullptr || profile->shader_v2_compute;
 }
 
 /// Whether guest_rip is in code the active profile knows to write per-frame data.

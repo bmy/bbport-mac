@@ -18,7 +18,9 @@ namespace BbportLauncher;
 public partial class MainWindow : Window
 {
     private readonly Store store = new();
-    private string language = "ru";
+    // English until ApplyLanguage() picks the saved choice or the Windows UI language: nothing
+    // Russian may show before it (the window is only shown after the constructor).
+    private string language = "en";
     private Process? game;
     private readonly StringBuilder log = new();
     private List<(string Index, string Name, bool Best)>? gpus;
@@ -59,15 +61,15 @@ public partial class MainWindow : Window
         ["fsr4_found"] = ("Ассеты найдены.", "The assets are found."),
         ["fsr4_missing"] = ("Нет папки fsr4_shaders рядом с лаунчером: распакуйте архив порта целиком. Игра включит FSR 3.1.",
                             "No fsr4_shaders folder next to the launcher: unpack the whole archive. The game falls back to FSR 3.1."),
-        ["files_fsr411"] = ("FSR 4.1.1: ассеты из своей DLL AMD", "FSR 4.1.1: assets from your AMD DLL"),
-        ["files_fsr411_description"] = ("Порт не распространяет файлы AMD. «Собрать из DLL AMD…» делает набор из вашей amd_fidelityfx_upscaler_dx12.dll 4.1.x (с amdxcffx64.dll драйвера — ещё модели FSR 4.1.2); можно и выбрать готовую папку fsr4_411.",
-                                        "The port ships nothing of AMD's. \"Build from an AMD DLL…\" makes the set from your amd_fidelityfx_upscaler_dx12.dll 4.1.x (with the driver's amdxcffx64.dll, FSR 4.1.2's models too); you can also choose a built fsr4_411 folder."),
+        ["files_fsr411"] = ("FSR 4.1.x: ассеты из своей DLL AMD", "FSR 4.1.x: assets from your AMD DLL"),
+        ["files_fsr411_description"] = ("Порт не распространяет файлы AMD. «Собрать из DLL AMD…» делает набор из вашей amd_fidelityfx_upscaler_dx12.dll 4.1.x. Модели FSR 4.1.2 (INT8 RDNA2, INT8 Lite): одна DLL из AMD FSR SDK 2.4 или DLL 4.1.x вместе с драйверным amdxcffx64.dll (Adrenalin 26.10.1+). Можно и выбрать готовую папку fsr4_411.",
+                                        "The port ships nothing of AMD's. \"Build from an AMD DLL…\" makes the set from your amd_fidelityfx_upscaler_dx12.dll 4.1.x. FSR 4.1.2's models (INT8 RDNA2, INT8 Lite): AMD FSR SDK 2.4's DLL alone, or a 4.1.x DLL together with the driver's amdxcffx64.dll (Adrenalin 26.10.1+). You can also choose a built fsr4_411 folder."),
         ["fsr411_found"] = ("Набор есть: {0}", "The set is there: {0}"),
         ["fsr411_missing"] = ("Набора нет: игра включит FSR 4 (или FSR 3.1).", "No set: the game falls back to FSR 4 (or FSR 3.1)."),
         ["fsr411_bad"] = ("В выбранной папке нет файлов набора FSR 4.1.1.", "The chosen folder has no FSR 4.1.1 set."),
         ["fsr411_build"] = ("Собрать из DLL AMD…", "Build from an AMD DLL…"),
-        ["fsr411_build_title"] = ("amd_fidelityfx_upscaler_dx12.dll 4.1.x (и, для моделей FSR 4.1.2, amdxcffx64.dll драйвера)",
-                                  "amd_fidelityfx_upscaler_dx12.dll 4.1.x (and, for FSR 4.1.2's models, the driver's amdxcffx64.dll)"),
+        ["fsr411_build_title"] = ("amd_fidelityfx_upscaler_dx12.dll 4.1.x (модели FSR 4.1.2: одна DLL из FSR SDK 2.4 или вместе с amdxcffx64.dll драйвера)",
+                                  "amd_fidelityfx_upscaler_dx12.dll 4.1.x (FSR 4.1.2's models: FSR SDK 2.4's DLL alone, or with the driver's amdxcffx64.dll)"),
         ["fsr411_building"] = ("Идёт сборка (минута-две): ход в журнале.", "Building (a minute or two): progress in the log."),
         ["fsr411_build_done"] = ("Набор FSR 4.1.1 собран.", "The FSR 4.1.1 set is built."),
         ["fsr411_build_failed"] = ("Сборка не удалась (код {0}): подробности в журнале.", "The build failed (code {0}): details in the log."),
@@ -466,6 +468,8 @@ public partial class MainWindow : Window
             }
             case "game_dir":
                 return FolderCard(item, key, null);
+            case "update_dir":
+                return FolderCard(item, key, null, auto: true);
             case "user_dir":
                 return FolderCard(item, key, Path.Combine(Store.DataDir, "user"));
             case "aspect_ratio":
@@ -494,14 +498,14 @@ public partial class MainWindow : Window
         return null;
     }
 
-    private Border FolderCard(JsonObject item, string key, string? defaultPath)
+    private Border FolderCard(JsonObject item, string key, string? defaultPath, bool auto = false)
     {
         var path = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = 0.85 };
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
         var browse = new Button { Content = T("browse"), Padding = new Thickness(14, 5, 14, 5) };
         buttons.Children.Add(browse);
         Button? reset = null;
-        if (defaultPath is not null)
+        if (defaultPath is not null || auto)
         {
             reset = new Button { Content = T("reset"), Padding = new Thickness(14, 5, 14, 5), Margin = new Thickness(8, 0, 0, 0) };
             buttons.Children.Add(reset);
@@ -518,7 +522,7 @@ public partial class MainWindow : Window
         {
             var value = store.Get(key);
             path.Text = value.Length > 0 ? value
-                : defaultPath is not null ? string.Format(T("default_user"), defaultPath) : "—";
+                : auto ? T("auto") : defaultPath is not null ? string.Format(T("default_user"), defaultPath) : "—";
             if (reset is not null)
                 reset.IsEnabled = value.Length > 0;
             UpdateGameStatus();
@@ -955,12 +959,28 @@ public partial class MainWindow : Window
 
     // --- the game -------------------------------------------------------------------------------
 
+    /// The update folder: the chosen one, else <game>-UPDATE beside the game folder.
+    private string? UpdateDir()
+    {
+        var chosen = store.Get("update_dir");
+        if (chosen.Length > 0)
+            return Directory.Exists(chosen) ? chosen : null;
+        var dir = store.Get("game_dir");
+        foreach (var suffix in new[] { "-UPDATE", "-update", "-patch", "-PATCH", "-Patch" })
+            if (Directory.Exists(dir + suffix))
+                return dir + suffix;
+        return null;
+    }
+
     private string? GameProblem()
     {
         var dir = store.Get("game_dir");
         if (dir.Length == 0)
             return T("no_game");
-        return File.Exists(Path.Combine(dir, "eboot.bin")) ? null : T("bad_game");
+        var update = UpdateDir();
+        return File.Exists(Path.Combine(dir, "eboot.bin")) ||
+               (update is not null && File.Exists(Path.Combine(update, "eboot.bin")))
+            ? null : T("bad_game");
     }
 
     private void UpdateGameStatus()
@@ -1009,18 +1029,22 @@ public partial class MainWindow : Window
         };
         info.Environment["PYTHONIOENCODING"] = "utf-8";
         game = new Process { StartInfo = info, EnableRaisingEvents = true };
+        var process = game;
         game.OutputDataReceived += (_, line) => AddLine(line.Data);
         game.ErrorDataReceived += (_, line) => AddLine(line.Data);
-        game.Exited += (_, _) => Dispatcher.BeginInvoke(() =>
+        process.Exited += (_, _) => Dispatcher.BeginInvoke(() =>
         {
-            var code = game?.ExitCode ?? 0;
-            game?.Dispose();
-            game = null;
+            var code = process.ExitCode; // the process that exited, even if the field changed since
+            process.Dispose();
+            if (ReferenceEquals(game, process))
+                game = null;
             AddLine(string.Format(T("exited"), code));
             UpdatePlayButton();
             UpdateGameStatus();
             if ((Sections.SelectedItem as ListBoxItem)?.Tag as string == "trophies")
                 BuildTrophies(); // what this session unlocked
+            if (code == 0)
+                Close(); // Exit to desktop and the game's own quit: no log to keep (#399)
         });
         try
         {

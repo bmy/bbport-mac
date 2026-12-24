@@ -12,6 +12,9 @@
 #include "shim/bb_env.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <thread>
 #include <chrono>
 #include <cstdio>
@@ -33,7 +36,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sched.h>
 #include <sys/mman.h>
+#ifdef __linux__ // bbport (macOS): prctl is Linux's (PR_SET_PDEATHSIG below)
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <csetjmp>
@@ -50,6 +57,7 @@
 #include "common/hash.h"
 #include "common/path_util.h"
 #include "common/serdes.h"
+#include "common/thread.h"
 #include "render/pipeline.h"
 #include "render/pipeline_store.h"
 #include "render/shader_capture.h"
@@ -122,7 +130,9 @@ std::optional<Translated> Translate(BbShaderCapture::Input& in, const Shader::Pr
                                            in.pgm_hash}};
     Shader::flat_buf_replay = &in.flat;
     static Shader::Pools pools;
-    auto bindings = in.bindings;
+    // Recorded before the vertex stage had a fixed start: translated at it (the start the game's
+    // draws look up now).
+    auto bindings = Shader::Backend::StageStart(in.sw_stage == Shader::SwStage::Vertex, in.bindings);
     const auto program = Shader::TranslateProgram(guest_code, pools, info, runtime_info, profile);
     Translated out;
     out.spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
@@ -158,6 +168,8 @@ std::vector<u8> RewriteMeta(std::vector<u8>&& meta, const std::vector<u8>& info,
     Shader::StageSpecialization spec{};
     spec.info = &old_info;
     spec.Deserialize(ar);
+    spec.start = Shader::Backend::StageStart(spec.runtime_info.sw_stage == Shader::SwStage::Vertex,
+                                             spec.start);
     Serialization::Archive out;
     Serialization::Writer writer{out};
     writer.Write(Vulkan::PipelineStore::ShaderMetaVersion);
@@ -421,6 +433,17 @@ std::unordered_set<u64> CachedPrograms(const fs::path& dir) {
     return hashes;
 }
 
+/// The guest addresses a motion-vector shader writes to. `--precompile` has no game to supply
+/// them: the recipe's own record keeps the addresses the game used when it was captured, so the
+/// SPIR-V and metadata still describe the same buffer (0 stays 0 for shaders without motion).
+std::pair<u64, u64> EffectiveMotion(const std::pair<u64, u64>& motion,
+                                    const BbShaderCapture::Input& in) {
+    if (motion.first != 0 || motion.second != 0) {
+        return motion;
+    }
+    return {in.params_address, in.positions_address};
+}
+
 /// Translates one recipe program's permutations into `out` (all of them or none).
 bool TranslateRecipe(const RecipeProgram& program, const GameShaders& game,
                      const Shader::Profile& profile, const std::pair<u64, u64>& motion,
@@ -458,8 +481,9 @@ bool TranslateRecipe(const RecipeProgram& program, const GameShaders& game,
             const auto* bytes = reinterpret_cast<const u8*>(ref_code->data());
             in.regions.push_back({ref.address, std::vector<u8>(bytes, bytes + ref.size)});
         }
-        in.params_address = motion.first;
-        in.positions_address = motion.second;
+        const auto perm_motion = EffectiveMotion(motion, in);
+        in.params_address = perm_motion.first;
+        in.positions_address = perm_motion.second;
         std::optional<Translated> result;
         try {
             result = Translate(in, profile);
@@ -475,7 +499,7 @@ bool TranslateRecipe(const RecipeProgram& program, const GameShaders& game,
         const std::string name = HexName(program.hash) + "_" + std::to_string(perm_idx);
         std::vector<u8> meta;
         try {
-            meta = RewriteMeta(std::vector<u8>(perm.meta), program_info, &motion);
+            meta = RewriteMeta(std::vector<u8>(perm.meta), program_info, &perm_motion);
         } catch (const std::exception&) {
             meta.clear();
         }
@@ -530,6 +554,9 @@ int RunSelf(std::initializer_list<std::string> args, bool below_normal = false) 
 int RebuildOneDir(const fs::path& dir) {
     auto header = ReadFile(dir / "profile.bin");
     if (header.size() != HeaderWords * 4 + sizeof(Shader::Profile)) {
+        // Not silent: a truncated or missing profile.bin used to just fail the child.
+        std::fprintf(stderr, "Shader cache %s: missing or invalid profile.bin (expected %zu bytes, got %zu)\n",
+                     dir.string().c_str(), HeaderWords * 4 + sizeof(Shader::Profile), header.size());
         return 1;
     }
     Shader::Profile profile{};
@@ -623,6 +650,8 @@ int ExportRecipes(const char* cache_dir, const char* game_dir, const char* out_p
     game.Load(game_dir, nullptr);
     std::printf("Shader recipes: %zu programs in the game's files\n", game.Count());
     if (game.Count() == 0) {
+        // A mistyped folder used to give up with no word about where it looked.
+        std::fprintf(stderr, "Shader recipes: no shader programs found in '%s' (checked dvdroot_ps4/shader, shader and eboot.bin)\n", game_dir);
         return 1;
     }
     std::map<u64, std::map<u64, BbShaderCapture::Input>> records;
@@ -745,17 +774,23 @@ int ExportRecipes(const char* cache_dir, const char* game_dir, const char* out_p
     return 0;
 }
 
-int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
-                  u64 motion_params, u64 motion_positions) {
-    const auto start = std::chrono::steady_clock::now();
-    const fs::path dir{cache_dir};
-    std::error_code ec;
-    if (fs::exists(dir / "import", ec)) {
-        return 0; // the last import is still to be merged (the pipeline cache does it)
+namespace {
+
+/// Why a cache's profile.bin is unusable (the import says so instead of returning 0 silently).
+enum class CacheProfileProblem { None, Invalid, Version };
+
+/// The device profile a cache directory was written for (profile.bin) and its versions.
+bool ReadCacheProfile(const fs::path& dir, Shader::Profile& profile,
+                      CacheProfileProblem* problem = nullptr) {
+    if (problem) {
+        *problem = CacheProfileProblem::None;
     }
     const auto header = ReadFile(dir / "profile.bin");
     if (header.size() != HeaderWords * 4 + sizeof(Shader::Profile)) {
-        return 0;
+        if (problem) {
+            *problem = CacheProfileProblem::Invalid;
+        }
+        return false;
     }
     u32 versions[HeaderWords];
     std::memcpy(versions, header.data(), sizeof(versions));
@@ -763,10 +798,461 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
         versions[1] != Vulkan::PipelineStore::ShaderBinaryVersion ||
         versions[2] != Vulkan::PipelineStore::ShaderMetaVersion ||
         versions[3] != Vulkan::PipelineStore::PipelineKeyVersion) {
+        if (problem) {
+            *problem = CacheProfileProblem::Version;
+        }
+        return false;
+    }
+    std::memcpy(&profile, header.data() + HeaderWords * 4, sizeof(profile));
+    return true;
+}
+
+/// One unit a worker translates: a recipe program (all its permutations) or one cache input whose
+/// SPIR-V is missing (an older build's, another GPU's, or a cleared one).
+struct ImportTask {
+    const RecipeProgram* program = nullptr;
+    u64 hash = 0;
+    size_t perm = 0;
+    fs::path input; ///< the cache's `.in` when `program` is null
+};
+
+/// Reads a cache `.in` back and writes its SPIR-V and metadata for `profile` (no game code
+/// needed: the input holds the program). False when the record is damaged or does not translate.
+bool TranslateCachedInput(const fs::path& dir, const fs::path& input_path, u64 hash, size_t perm,
+                          const Shader::Profile& profile, const std::pair<u64, u64>& motion,
+                          const fs::path& out) {
+    BbShaderCapture::Input in;
+    const auto bytes = ReadFile(input_path);
+    if (!BbShaderCapture::ReadInput(bytes, in) || in.pgm_hash != hash ||
+        in.perm_idx != perm || in.code.empty()) {
+        return false;
+    }
+    const auto perm_motion = EffectiveMotion(motion, in);
+    in.params_address = perm_motion.first;
+    in.positions_address = perm_motion.second;
+    std::optional<Translated> result;
+    try {
+        result = Translate(in, profile);
+    } catch (const std::exception&) {
+        result.reset();
+    }
+    if (!result) {
+        return false;
+    }
+    auto meta = ReadFile(dir / (HexName(HashCombine(hash, u64(perm))) + ".meta"));
+    if (meta.empty()) {
+        return false;
+    }
+    try {
+        meta = RewriteMeta(std::move(meta), result->info, &perm_motion);
+    } catch (const std::exception&) {
+        return false;
+    }
+    const std::string name = HexName(hash) + "_" + std::to_string(perm);
+    const auto* words = reinterpret_cast<const u8*>(result->spv.data());
+    // The input goes with them: a program the game compiles meanwhile adopts them under a new
+    // permutation index. The addresses in the record are the ones this translation used.
+    return !meta.empty() &&
+           WriteFile(out / (name + ".in"), BbShaderCapture::WriteInput(in)) &&
+           WriteFile(out / (name + ".spv"), {words, result->spv.size() * sizeof(u32)}) &&
+           WriteFile(out / (HexName(HashCombine(hash, u64(perm))) + ".meta"), meta);
+}
+
+/// The tasks only the cache's own `.in` records can give (no recipes, or a pack that lacks them):
+/// every permutation without SPIR-V. `skip` holds the permutations the recipes already cover.
+void AddCacheTasks(const fs::path& dir, const std::unordered_set<u64>& skip,
+                   const std::unordered_set<u64>& failed, std::vector<ImportTask>& tasks) {
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator{dir, ec}) {
+        if (entry.path().extension() != ".in") {
+            continue;
+        }
+        const std::string stem = entry.path().stem().string();
+        const size_t underscore = stem.rfind('_');
+        if (underscore == std::string::npos) {
+            continue;
+        }
+        const u64 hash = std::strtoull(stem.c_str(), nullptr, 16);
+        const size_t perm = std::strtoull(stem.c_str() + underscore + 1, nullptr, 10);
+        // Without its metadata a leftovers' `.in` gives no specialization to compile a pipeline
+        // with; the game translates such a program again when it needs it.
+        if (hash == 0 || failed.contains(hash) || fs::exists(dir / (stem + ".spv"), ec) ||
+            !fs::exists(dir / (HexName(HashCombine(hash, u64(perm))) + ".meta"), ec) ||
+            skip.contains(HashCombine(hash, u64(perm)))) {
+            continue;
+        }
+        tasks.push_back({.hash = hash, .perm = perm, .input = entry.path()});
+    }
+}
+
+#ifndef _WIN32
+/// Tasks for the workers: a shared, zero-filled page (children inherit it through fork) with the
+/// next index, the claimed state of each task, the task each worker is on (crash recovery), and
+/// the program the game asked for (import.priority).
+struct SharedQueue {
+    size_t next;
+    size_t completed;
+    u64 priority;
+    size_t current[16]; ///< task index, ~0 when the worker is between tasks
+    u32 state[1];       ///< 0 free, 1 claimed, 2 failed, 3 done
+};
+
+u32 AvailableCpus() {
+#ifdef __APPLE__
+    // bbport (macOS): no CPU affinity masks; every core.
+    return std::max(1u, std::thread::hardware_concurrency());
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        const u32 count = CPU_COUNT(&set);
+        if (count != 0) {
+            return count;
+        }
+    }
+    return std::max(1u, std::thread::hardware_concurrency());
+#endif
+}
+
+u32 ImportWorkers() {
+    if (bb_env_off("BB_IMPORT_PARALLEL")) {
+        return 1;
+    }
+    if (const char* env = bb_env("BB_IMPORT_THREADS"); env && *env) {
+        const long value = std::strtol(env, nullptr, 10);
+        if (value > 0) {
+            return u32(std::min<long>(value, 16));
+        }
+    }
+    // One CPU for the game's own threads; the stage cores are already outside the inherited mask.
+    return std::clamp<u32>(AvailableCpus() - 1, 1, 12);
+}
+
+u32 ClaimTask(SharedQueue* queue, size_t count, const std::vector<ImportTask>& tasks,
+              u64& seen_priority) {
+    const u64 priority = __atomic_load_n(&queue->priority, __ATOMIC_ACQUIRE);
+    if (priority != 0 && priority != seen_priority) {
+        seen_priority = priority;
+        for (size_t i = 0; i < count; ++i) {
+            if (tasks[i].hash != priority) {
+                continue; // the game asked for this program's module, not the next task
+            }
+            u32 expected = 0;
+            if (__atomic_compare_exchange_n(&queue->state[i], &expected, 1, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                return u32(i);
+            }
+        }
+    }
+    for (;;) {
+        const size_t i = __atomic_fetch_add(&queue->next, 1, __ATOMIC_RELAXED);
+        if (i >= count) {
+            return ~0u;
+        }
+        u32 expected = 0;
+        if (__atomic_compare_exchange_n(&queue->state[i], &expected, 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return u32(i);
+        }
+    }
+}
+
+/// A worker process: claims tasks until none is left, translates, records its current task so the
+/// parent can mark it failed if the translator ends the process.
+void WorkerLoop(u32 index, SharedQueue* queue, size_t count, const std::vector<ImportTask>& tasks,
+                const GameShaders* game, const Shader::Profile& profile,
+                const std::pair<u64, u64>& motion, const fs::path& dir, const fs::path& staging) {
+    Common::SetCurrentThreadName("bb:ShaderTranslate");
+    u64 seen_priority = 0;
+    for (;;) {
+        u32 task = u32(ClaimTask(queue, count, tasks, seen_priority));
+        if (task == ~0u) {
+            break;
+        }
+        __atomic_store_n(&queue->current[index], size_t(task), __ATOMIC_RELEASE);
+        bool ok;
+        if (tasks[task].program) {
+            ok = TranslateRecipe(*tasks[task].program, *game, profile, motion, staging);
+        } else {
+            ok = TranslateCachedInput(dir, tasks[task].input, tasks[task].hash, tasks[task].perm,
+                                      profile, motion, staging);
+        }
+        if (!ok && tasks[task].program) {
+            std::ofstream{dir / "import.failed", std::ios::app}
+                << HexName(tasks[task].program->hash) << '\n';
+        }
+        __atomic_store_n(&queue->state[task], ok ? 3 : 2, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&queue->completed, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&queue->current[index], ~size_t{0}, __ATOMIC_RELEASE);
+    }
+}
+
+/// Translates `tasks` on several forked processes (fixed guest addresses need one address space
+/// each). The parent polls the game's priority requests and reports progress. A translator crash
+/// loses only the task it was on: it is marked failed and another worker goes on.
+void RunTasks(const fs::path& dir, const fs::path& staging, const std::vector<ImportTask>& tasks,
+              const GameShaders* game, const Shader::Profile& profile,
+              const std::pair<u64, u64>& motion) {
+    if (tasks.empty()) {
+        std::error_code ec;
+        fs::remove(dir / "import.priority", ec);
+        return;
+    }
+    const size_t count = tasks.size();
+    const size_t states_at = offsetof(SharedQueue, state);
+    const size_t bytes = states_at + count * sizeof(u32);
+    auto* queue = static_cast<SharedQueue*>(
+        mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    /// One task in this process: the fallback when no worker can run (no shared queue, no fork).
+    const auto translate_serial = [&](const ImportTask& task) {
+        if (task.program) {
+            if (TranslateRecipe(*task.program, *game, profile, motion, staging)) {
+                return true;
+            }
+            std::ofstream{dir / "import.failed", std::ios::app}
+                << HexName(task.program->hash) << '\n';
+            return false;
+        }
+        return TranslateCachedInput(dir, task.input, task.hash, task.perm, profile, motion,
+                                    staging);
+    };
+    if (queue == MAP_FAILED) {
+        std::printf("Shader recipes: cannot share the work queue, translating one at a time\n");
+        for (const auto& task : tasks) {
+            translate_serial(task);
+        }
+        std::error_code ec;
+        fs::remove(dir / "import.priority", ec);
+        return;
+    }
+    std::memset(queue, 0, bytes);
+    queue->priority = 0;
+    queue->completed = 0;
+    for (auto& current : queue->current) {
+        current = ~size_t{0};
+    }
+    auto* states = reinterpret_cast<u32*>(reinterpret_cast<char*>(queue) + states_at);
+    u32 workers = ImportWorkers();
+    workers = u32(std::min<size_t>(workers, std::max<size_t>(count, 1)));
+    std::printf("Shader recipes: translating %zu tasks on %u processes (%u CPUs available)\n",
+                count, workers, AvailableCpus());
+    std::vector<pid_t> children(workers, -1);
+    const pid_t parent = getpid();
+    const auto spawn = [&](u32 w) {
+        std::fflush(stdout);
+        const pid_t child = fork();
+        if (child == 0) {
+            // The import process is killed when the game unloads the cache; its translators go
+            // with it instead of writing into a staging folder the next session will delete.
+#ifdef __APPLE__
+            // bbport (macOS): no PR_SET_PDEATHSIG: a thread of the child watches for the parent
+            // going away (the child is then re-parented) and ends the translator.
+            std::thread([parent] {
+                while (getppid() == parent) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+                _exit(0);
+            }).detach();
+#else
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+            if (getppid() != parent) {
+                _exit(0);
+            }
+            WorkerLoop(w, queue, count, tasks, game, profile, motion, dir, staging);
+            _exit(0);
+        }
+        children[w] = child;
+    };
+    u32 running = 0;
+    for (u32 w = 0; w < workers; ++w) {
+        spawn(w);
+        running += children[w] > 0 ? 1 : 0;
+    }
+    const auto finish = [&] {
+        munmap(queue, bytes);
+        std::error_code ec;
+        fs::remove(dir / "import.priority", ec);
+    };
+    if (running == 0) {
+        // fork is refused (a process limit, a sandbox): one process, as before.
+        std::printf("Shader recipes: no translation process could start, translating one at a "
+                    "time\n");
+        for (const auto& task : tasks) {
+            translate_serial(task);
+        }
+        finish();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    auto last_report = start;
+    u32 crashes = 0;
+    while (running != 0) {
+        int status = 0;
+        const pid_t pid = waitpid(-1, &status, WNOHANG);
+        if (pid > 0) {
+            const auto found = std::find(children.begin(), children.end(), pid);
+            if (found != children.end()) {
+                const u32 w = u32(std::distance(children.begin(), found));
+                --running;
+                children[w] = -1;
+                const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                if (!ok) {
+                    // The program the worker was on is remembered even when no new worker starts:
+                    // whatever killed it is likely to kill the parent too.
+                    const size_t task = __atomic_load_n(&queue->current[w], __ATOMIC_ACQUIRE);
+                    if (task < count &&
+                        __atomic_load_n(&states[task], __ATOMIC_ACQUIRE) == 1) {
+                        if (tasks[task].program) {
+                            std::ofstream{dir / "import.failed", std::ios::app}
+                                << HexName(tasks[task].program->hash) << '\n';
+                        }
+                        __atomic_store_n(&states[task], 2, __ATOMIC_RELAXED);
+                    }
+                    if (crashes < 16) {
+                        ++crashes;
+                        std::printf("Shader recipes: a translation process ended (code %d), "
+                                    "starting another\n",
+                                    WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+                        std::fflush(stdout);
+                        spawn(w);
+                        if (children[w] > 0) {
+                            ++running;
+                        }
+                    } else {
+                        std::printf("Shader recipes: translations keep ending (code %d), no more "
+                                    "processes are started\n",
+                                    WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+                        std::fflush(stdout);
+                    }
+                }
+            }
+        } else if (pid < 0 && errno != EINTR && errno != ECHILD) {
+            break;
+        }
+        // The game asked for one program (import.priority): its workers pick it up next.
+        if (const auto wanted = ReadFile(dir / "import.priority"); !wanted.empty()) {
+            char text[32]{};
+            std::memcpy(text, wanted.data(), std::min<size_t>(wanted.size(), sizeof(text) - 1));
+            const u64 hash = std::strtoull(text, nullptr, 16);
+            if (hash != 0) {
+                __atomic_store_n(&queue->priority, hash, __ATOMIC_RELEASE);
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_report >= std::chrono::milliseconds(500)) {
+            last_report = now;
+            u32 files = 0;
+            std::error_code ec;
+            for (const auto& entry : fs::directory_iterator{staging, ec}) {
+                files += entry.path().extension() == ".spv" ? 1 : 0;
+            }
+            const u64 done = __atomic_load_n(&queue->completed, __ATOMIC_RELAXED);
+            std::printf("Shader recipes: %llu/%zu tasks, %u permutations written, %.1f s\n",
+                        (unsigned long long)done, count, files,
+                        std::chrono::duration<double>(now - start).count());
+            std::fflush(stdout);
+        }
+        usleep(20 * 1000);
+    }
+    for (const pid_t child : children) {
+        if (child > 0) {
+            int status = 0;
+            waitpid(child, &status, 0);
+        }
+    }
+    // A worker that ended between claiming a task and recording it leaves its task claimed (1):
+    // the parent does not run what may have killed it, it is remembered as failed. Tasks no
+    // worker ever claimed (0, e.g. after the last process ended) are translated here.
+    u32 recovered = 0, lost = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const u32 state = __atomic_load_n(&states[i], __ATOMIC_RELAXED);
+        if (state == 2 || state == 3) {
+            continue;
+        }
+        if (state == 1) {
+            if (tasks[i].program) {
+                std::ofstream{dir / "import.failed", std::ios::app}
+                    << HexName(tasks[i].program->hash) << '\n';
+            }
+            __atomic_store_n(&states[i], 2, __ATOMIC_RELAXED);
+            ++lost;
+            continue;
+        }
+        if (translate_serial(tasks[i])) {
+            __atomic_store_n(&states[i], 3, __ATOMIC_RELAXED);
+            ++recovered;
+        } else {
+            __atomic_store_n(&states[i], 2, __ATOMIC_RELAXED);
+            ++lost;
+        }
+    }
+    if (recovered != 0) {
+        std::printf("Shader recipes: %u tasks were translated after their processes ended\n",
+                    recovered);
+    }
+    if (lost != 0) {
+        std::printf("Shader recipes: %u tasks could not be translated\n", lost);
+    }
+    finish();
+}
+#endif
+
+/// Moves what an import process left in `import/` into the cache (bb-probe --precompile; the
+/// game's merge does the same with shader modules). Returns the number of files moved.
+u32 MergeStaged(const fs::path& dir) {
+    const fs::path from = dir / "import";
+    std::error_code ec;
+    if (!fs::is_directory(from, ec)) {
         return 0;
     }
+    u32 moved = 0;
+    for (const auto& entry : fs::directory_iterator{from, ec}) {
+        if (!entry.is_regular_file(ec)) {
+            continue;
+        }
+        const fs::path to = dir / entry.path().filename();
+        if (entry.path().extension() == ".spv" && fs::exists(to, ec)) {
+            fs::remove(entry.path(), ec);
+            continue;
+        }
+        fs::rename(entry.path(), to, ec);
+        if (!ec) {
+            ++moved;
+        }
+    }
+    fs::remove_all(from, ec);
+    return moved;
+}
+
+} // namespace
+
+int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
+                  u64 motion_params, u64 motion_positions) {
+    const auto start = std::chrono::steady_clock::now();
+    const fs::path dir{cache_dir};
+    std::error_code ec;
+    // A request from the last session (the game compiles at start): this import has its own.
+    fs::remove(dir / "import.priority", ec);
+    if (fs::exists(dir / "import", ec)) {
+        return 0; // the last import is still to be merged (the pipeline cache does it)
+    }
     Shader::Profile profile{};
-    std::memcpy(&profile, header.data() + HeaderWords * 4, sizeof(profile));
+    CacheProfileProblem problem = CacheProfileProblem::None;
+    if (!ReadCacheProfile(dir, profile, &problem)) {
+        // Used to return 0 (success) with nothing said: a corrupt profile.bin or a build's other
+        // versions looked like an import that did nothing. Based on SrShadowy/bloodborne_pc@49250fe.
+        if (problem == CacheProfileProblem::Version) {
+            std::fprintf(stderr, "Shader recipes: version mismatch in %s/profile.bin (expected binary %u, meta %u, key %u)\n",
+                         dir.string().c_str(), Vulkan::PipelineStore::ShaderBinaryVersion,
+                         Vulkan::PipelineStore::ShaderMetaVersion,
+                         Vulkan::PipelineStore::PipelineKeyVersion);
+        } else {
+            std::fprintf(stderr, "Shader recipes: missing or invalid profile.bin in %s\n",
+                         dir.string().c_str());
+        }
+        return 1;
+    }
     // The cache of an older build, its metadata and pipeline keys kept by BlobStore::Clear: added
     // to the pack where an input gives each permutation (MergeMetas, as for another player's
     // cache), once; the merged pack is imported instead of the shipped one.
@@ -824,19 +1310,30 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     }
     std::vector<const RecipeProgram*> todo;
     std::unordered_set<u64> wanted;
+    std::unordered_set<u64> recipe_perms;
     for (const auto& program : programs) {
         if (cached.contains(program.hash) || failed.contains(program.hash)) {
             continue;
         }
         todo.push_back(&program);
         wanted.insert(program.hash);
+        for (size_t perm = 0; perm < program.perms.size(); ++perm) {
+            recipe_perms.insert(HashCombine(program.hash, u64(perm)));
+        }
         for (const auto& perm : program.perms) {
             for (const auto& ref : perm.refs) {
                 wanted.insert(ref.hash);
             }
         }
     }
-    if (todo.empty()) {
+    // Programs of the cache the pack lacks (or a cache with no pack): their `.in` records hold
+    // the code, so they translate without the game's files.
+    std::vector<ImportTask> tasks;
+    for (const auto* program : todo) {
+        tasks.push_back({.program = program, .hash = program->hash});
+    }
+    AddCacheTasks(dir, recipe_perms, failed, tasks);
+    if (tasks.empty()) {
         return 0;
     }
     // The translation needs guest addresses free: only in its own process, before the game
@@ -850,55 +1347,31 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
     }
 #endif
     GameShaders game;
-    game.Load(game_dir, &wanted);
+    if (!todo.empty()) {
+        game.Load(game_dir, &wanted);
+    }
     const fs::path staging = dir / "import.tmp";
     fs::remove_all(staging, ec);
     fs::create_directories(staging, ec);
     const std::pair<u64, u64> motion{motion_params, motion_positions};
-    // A compiler assertion ends only the child: the program it was translating is remembered as
-    // failed (never tried again) and the next child goes on after it.
     size_t next = 0;
 #ifdef _WIN32
-    for (const auto* program : todo) {
-        const u64 hash = program->hash;
-        WriteFile(dir / "import.current", {reinterpret_cast<const u8*>(&hash), sizeof(hash)});
-        TranslateRecipe(*program, game, profile, motion, staging);
+    for (const auto& task : tasks) {
+        if (task.program) {
+            const u64 hash = task.program->hash;
+            WriteFile(dir / "import.current", {reinterpret_cast<const u8*>(&hash), sizeof(hash)});
+            TranslateRecipe(*task.program, game, profile, motion, staging);
+        } else {
+            TranslateCachedInput(dir, task.input, task.hash, task.perm, profile, motion, staging);
+        }
     }
     fs::remove(dir / "import.current", ec);
-    next = todo.size();
+    next = tasks.size();
 #else
-    for (u32 crashes = 0; next < todo.size() && crashes < 16; ++crashes) {
-        std::fflush(stdout);
-        const pid_t child = fork();
-        if (child == 0) {
-            for (size_t i = next; i < todo.size(); ++i) {
-                const u64 index = i;
-                WriteFile(staging / "progress", {reinterpret_cast<const u8*>(&index), sizeof(index)});
-                TranslateRecipe(*todo[i], game, profile, motion, staging);
-            }
-            _exit(0);
-        }
-        int status = 0;
-        if (child < 0 || waitpid(child, &status, 0) != child) {
-            break;
-        }
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-            next = todo.size();
-            break;
-        }
-        const auto progress = ReadFile(staging / "progress");
-        u64 index = todo.size();
-        if (progress.size() == sizeof(index)) {
-            std::memcpy(&index, progress.data(), sizeof(index));
-        }
-        if (index >= todo.size()) {
-            break;
-        }
-        std::ofstream{dir / "import.failed", std::ios::app} << HexName(todo[index]->hash) << '\n';
-        next = index + 1;
-    }
+    RunTasks(dir, staging, tasks, todo.empty() ? nullptr : &game, profile, motion);
+    next = tasks.size();
 #endif
-    fs::remove(staging / "progress", ec);
+    (void)next;
     std::unordered_set<u64> perm_hashes;
     u32 imported = 0, perms = 0;
     for (const auto* program : todo) {
@@ -920,17 +1393,105 @@ int ImportRecipes(const char* cache_dir, const char* pack, const char* game_dir,
         }
     }
     if (imported == 0) {
-        fs::remove_all(staging, ec);
-        return 0;
+        // Cache inputs may still have been translated (no recipe program among them).
+        u32 cache_files = 0;
+        for (const auto& entry : fs::directory_iterator{staging, ec}) {
+            cache_files += entry.path().extension() == ".spv" ? 1 : 0;
+        }
+        if (cache_files == 0) {
+            fs::remove_all(staging, ec);
+            return 0;
+        }
+    }
+    u32 spv_written = 0;
+    for (const auto& entry : fs::directory_iterator{staging, ec}) {
+        spv_written += entry.path().extension() == ".spv" ? 1 : 0;
     }
     fs::rename(staging, dir / "import", ec);
     std::printf("Shader recipes: %u programs (%u permutations) and %u pipelines translated for "
-                "this GPU in %.1f s (%zu failed)\n",
+                "this GPU in %.1f s (%zu tasks, %u SPIR-V files)\n",
                 imported, perms, pipelines,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
-                todo.size() - imported);
+                tasks.size(), spv_written);
     return ec ? 1 : 0;
 }
+
+int Precompile(const char* cache_dir, const char* pack, const char* game_dir) {
+    const fs::path dir{cache_dir};
+    Shader::Profile profile{};
+    if (!ReadCacheProfile(dir, profile)) {
+        std::printf("precompile: no profile.bin for this build in %s (start the game once, so it "
+                    "writes this GPU's profile, then precompile)\n",
+                    dir.string().c_str());
+        return 1;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if (pack && *pack && fs::exists(pack)) {
+        if (const int rc = ImportRecipes(cache_dir, pack, game_dir, 0, 0); rc != 0) {
+            std::printf("precompile: importing the recipes failed (%d)\n", rc);
+            return rc;
+        }
+    }
+    const u32 merged = MergeStaged(dir);
+    std::vector<ImportTask> tasks;
+    std::unordered_set<u64> none;
+    AddCacheTasks(dir, none, {}, tasks);
+    std::printf("precompile: %u staged files merged, %zu cache permutations without SPIR-V\n",
+                merged, tasks.size());
+    if (!tasks.empty()) {
+#ifndef _WIN32
+        const fs::path staging = dir / "precompile.tmp";
+        std::error_code ec;
+        fs::remove_all(staging, ec);
+        fs::create_directories(staging, ec);
+        RunTasks(dir, staging, tasks, nullptr, profile, {0, 0});
+        // The translated files go into the cache as they are (no game to merge them). The
+        // metadata is rewritten too (this build's versions, the recorded motion addresses): it
+        // has to go with its SPIR-V, or the cache pairs the old description with new code. The
+        // metadata goes first: a shortfall there leaves the cache unchanged, not new code with
+        // the old description.
+        u32 metas = 0, moved = 0, failed = 0;
+        for (const auto& entry : fs::directory_iterator{staging, ec}) {
+            if (entry.path().extension() != ".meta") {
+                continue;
+            }
+            fs::rename(entry.path(), dir / entry.path().filename(), ec);
+            ++metas;
+            failed += ec ? 1 : 0;
+        }
+        if (metas == tasks.size() && failed == 0) {
+            for (const auto& entry : fs::directory_iterator{staging, ec}) {
+                if (entry.path().extension() != ".spv") {
+                    continue;
+                }
+                fs::rename(entry.path(), dir / entry.path().filename(), ec);
+                if (ec) {
+                    ++failed;
+                } else {
+                    ++moved;
+                }
+            }
+        }
+        fs::remove_all(staging, ec);
+        std::printf("precompile: %u permutations translated in %.1f s\n", moved,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+                        .count());
+        if (failed != 0 || moved != tasks.size()) {
+            std::printf("precompile: %u of %zu cache permutations could not be translated\n",
+                        u32(tasks.size()) - moved, tasks.size());
+            return 1;
+        }
+#else
+        std::printf("precompile: translating the cache's own inputs is not supported here\n");
+        return 1;
+#endif
+    }
+    std::printf("precompile: done in %.1f s (%s)\n",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+                dir.string().c_str());
+    return 0;
+}
+
 
 } // namespace BbShaderRebuild
 
@@ -948,6 +1509,10 @@ extern "C" int bbgpu_import_shader_recipes(const char* cache_dir, const char* pa
                                            unsigned long long motion_positions) {
     return BbShaderRebuild::ImportRecipes(cache_dir, pack, game_dir, motion_params,
                                           motion_positions);
+}
+
+extern "C" int bbgpu_precompile(const char* cache_dir, const char* pack, const char* game_dir) {
+    return BbShaderRebuild::Precompile(cache_dir, pack, game_dir);
 }
 
 /// bb-probe --rebuild-shader-cache DIR: RebuildCaches' child where there is no fork (Windows).

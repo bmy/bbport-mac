@@ -14,6 +14,10 @@ bbport's code — the runtime in src/, the GPU layer in gpu/, the scripts, the l
 them, keep this file, and say in your own documentation that the code comes from bbport, with a
 link to the repository above. Code reused from a fork of bbport is bbport's code too.
 
+The v2 shader translator (gpu/shader/v2) is original bbport code under GPL-2.0-or-later. It uses
+bbport's own GCN ISA table (gpu/gcn/isa_table.inc); no Mesa ACO tables are copied, so no MIT
+notice is added for it.
+
 Code bbport is built on, with its own notices kept in its files:
 
 - shadPS4 (https://github.com/shadps4-emu/shadPS4, GPL-2.0-or-later, Copyright shadPS4 Emulator

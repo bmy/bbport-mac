@@ -56,6 +56,7 @@ extern char** environ;
 #include "render/pipeline_store.h"
 #include "render/scheduler.h"
 #include "render/shader_capture.h"
+#include "render/v2_bind_compute.h"
 #include "render/vk_draw_prep.h"
 #include "shader/backend/spirv/emit_spirv.h"
 #include "shader/info.h"
@@ -288,6 +289,91 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
     return info;
 }
 
+u32 PipelineCache::FillColorTargets(const Gcn::Regs& regs, GraphicsPipelineKey& key) {
+    const bool color_disabled =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    u32 num_bound = 0;
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        if (color_disabled || !regs.color_buffers[cb] || !regs.color_target_mask.GetMask(cb)) {
+            continue;
+        }
+        ++num_bound;
+        const auto& col_buf = regs.color_buffers[cb];
+        auto& color_buffer = key.color_buffers[cb];
+        color_buffer.data_format = col_buf.GetDataFmt();
+        color_buffer.num_format = col_buf.GetNumberFmt();
+        color_buffer.num_conversion = col_buf.GetNumberConversion();
+        color_buffer.export_format = regs.color_export_format.GetFormat(cb);
+        color_buffer.swizzle = col_buf.Swizzle();
+        const auto& bc = regs.blend_control[cb];
+        color_buffer.blend_self_scale =
+            bc.enable && !col_buf.info.blend_bypass &&
+            (bc.color_func == Gcn::BlendControl::BlendFunc::Min ||
+             bc.color_func == Gcn::BlendControl::BlendFunc::Max) &&
+            bc.color_src_factor == Gcn::BlendControl::BlendFactor::SrcColor &&
+            bc.color_dst_factor == Gcn::BlendControl::BlendFactor::DstColor;
+    }
+    return num_bound;
+}
+
+bool PipelineCache::MotionPossible(const Gcn::Regs& regs) const {
+    // Not for FSR 1 (spatial: no motion vectors) — unless frame generation runs: it needs them
+    // even with a spatial upscaler (a5bdf0c).
+    const auto upscaler = BbSettings::Get().upscaler.load(std::memory_order_relaxed);
+    const auto frame_generation = BbSettings::Get().frame_generation.load(std::memory_order_relaxed);
+    const auto& db = regs.depth_buffer;
+    const bool color_disabled =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
+    u32 num_bound = 0;
+    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+        num_bound += !color_disabled && regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb);
+    }
+    return Shader::MotionVectors::positions_address != 0 && num_bound >= 5 &&
+           (!BbSettings::IsSpatial(upscaler) || frame_generation != BbSettings::FrameGenOff) &&
+#ifdef __APPLE__
+           // bbport (macOS): no target bound at or past the motion slot (see GraphicsKey).
+           [&] {
+               for (u32 cb = Shader::MotionVectors::Output; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
+                   if (!color_disabled && regs.color_buffers[cb] &&
+                       regs.color_target_mask.GetMask(cb)) {
+                       return false;
+                   }
+               }
+               return true;
+           }() &&
+#else
+           !regs.color_buffers[Shader::MotionVectors::Output] &&
+#endif
+           db.DepthValid() &&
+           db.NumSamples() == 1 && !regs.IsClipDisabled() &&
+           regs.stage_enable.raw == Gcn::ShaderStageEnable::VgtStages::Vs;
+}
+
+bool PipelineCache::MotionWanted(const Shader::Info* vs) const {
+    // BB_OBJECT_MOTION_ALL=1: the old broad selection, for visual A/B tests.
+    static const bool all_motion = bb_env_on("BB_OBJECT_MOTION_ALL");
+    if (all_motion) {
+        return true;
+    }
+    if (!vs) {
+        return false;
+    }
+    // Shaders with a bone palette (motion_history.h). Small skeletons (weapons, props) also
+    // include static world pieces: the rasterizer gives those history only while their
+    // constants change.
+    for (const auto& resource : vs->buffers) {
+        if (resource.IsSpecial()) {
+            continue;
+        }
+        const auto buffer = resource.GetSharp(*vs);
+        if (buffer.Valid() && buffer.GetStride() == 16 &&
+            Motion::ClassifyBuffer(buffer.GetSize()) != Motion::BufferRole::Other) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = *sel.regs;
@@ -311,34 +397,13 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     key.num_samples = key.depth_samples;
     key.cb_shader_mask = regs.color_shader_mask;
 
+    // The color targets the fragment stage is translated for.
     const bool color_disabled =
         regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const auto bound = [&](u32 cb) {
         return !color_disabled && regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb);
     };
-
-    // The color targets the fragment stage is translated for.
-    u32 num_bound = 0;
-    for (u32 cb = 0; cb < Gcn::NUM_COLOR_BUFFERS; ++cb) {
-        if (!bound(cb)) {
-            continue;
-        }
-        ++num_bound;
-        const auto& col_buf = regs.color_buffers[cb];
-        auto& color_buffer = key.color_buffers[cb];
-        color_buffer.data_format = col_buf.GetDataFmt();
-        color_buffer.num_format = col_buf.GetNumberFmt();
-        color_buffer.num_conversion = col_buf.GetNumberConversion();
-        color_buffer.export_format = regs.color_export_format.GetFormat(cb);
-        color_buffer.swizzle = col_buf.Swizzle();
-        const auto& bc = regs.blend_control[cb];
-        color_buffer.blend_self_scale =
-            bc.enable && !col_buf.info.blend_bypass &&
-            (bc.color_func == Gcn::BlendControl::BlendFunc::Min ||
-             bc.color_func == Gcn::BlendControl::BlendFunc::Max) &&
-            bc.color_src_factor == Gcn::BlendControl::BlendFactor::SrcColor &&
-            bc.color_dst_factor == Gcn::BlendControl::BlendFactor::DstColor;
-    }
+    const u32 num_bound = FillColorTargets(regs, key);
 
 #ifdef __APPLE__
     // bbport (macOS): no target bound at or past the motion slot (none in a gap below it either:
@@ -360,18 +425,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
 #endif
     // Only potentially animated G-buffer draws may use the extra motion attachment. The
     // ordinary stage variant is needed first to inspect the vertex shader's resources.
-    // Not for FSR 1 (spatial: no motion vectors).
-    const bool motion_possible =
-        Shader::MotionVectors::positions_address != 0 && num_bound >= 5 &&
-        !BbSettings::IsSpatial(BbSettings::Get().upscaler.load(std::memory_order_relaxed)) &&
-#ifdef __APPLE__
-        motion_slot_free &&
-#else
-        !regs.color_buffers[Shader::MotionVectors::Output] &&
-#endif
-        db.DepthValid() &&
-        db.NumSamples() == 1 && !regs.IsClipDisabled() &&
-        regs.stage_enable.raw == Gcn::ShaderStageEnable::VgtStages::Vs;
+    (void)num_bound; // counted again by MotionPossible
+    const bool motion_possible = MotionPossible(regs);
     sel.motion = false;
 
     if (!RefreshGraphicsStages(sel)) {
@@ -379,22 +434,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
     if (motion_possible) {
         const auto* vs = sel.infos[static_cast<u32>(SwStage::Vertex)];
-        if (vs) {
-            // Shaders with a bone palette (motion_history.h). Small skeletons (weapons, props)
-            // also include static world pieces: the rasterizer gives those history only while
-            // their constants change.
-            for (const auto& resource : vs->buffers) {
-                if (resource.IsSpecial()) {
-                    continue;
-                }
-                const auto buffer = resource.GetSharp(*vs);
-                if (buffer.Valid() && buffer.GetStride() == 16 &&
-                    Motion::ClassifyBuffer(buffer.GetSize()) != Motion::BufferRole::Other) {
-                    sel.motion = true;
-                    break;
-                }
-            }
-        }
+        sel.motion = MotionWanted(vs);
         // BB_MOTION_SELECT_LOG=1: each G-buffer vertex shader once, with its buffer sizes and
         // the selection, to find animated models that the size rule leaves out.
         static const bool select_log = bb_env_on("BB_MOTION_SELECT_LOG");
@@ -416,11 +456,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                             sel.motion ? "ON " : "off", sizes.c_str());
             }
         }
-        // BB_OBJECT_MOTION_ALL=1: the old broad selection, for visual A/B tests.
-        static const bool all_motion = bb_env_on("BB_OBJECT_MOTION_ALL");
-        if (all_motion) {
-            sel.motion = true;
-        }
+        // BB_OBJECT_MOTION_ALL=1: the old broad selection, for visual A/B tests (MotionWanted).
         if (sel.motion && !RefreshGraphicsStages(sel)) {
             return false;
         }
@@ -490,6 +526,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     bool not_a_program = false;
     const auto& regs = *sel.regs;
     auto& key = sel.graphics_key;
+    key.v2_stages = 0;
     sel.fetch_shader = std::nullopt;
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
@@ -518,8 +555,16 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
+        // The vertex stage at its fixed start (Shader::Backend::VertexStart); the next stage
+        // continues after the ones before it.
+        const bool vertex = stage_out == SwStage::Vertex;
+        const auto before = binding;
+        binding = Shader::Backend::StageStart(vertex, binding);
         std::tie(sel.infos[out], sel.modules[out], fetch_shader, key.stage_hashes[out]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
+        if (vertex) {
+            binding = before;
+        }
         if (!sel.infos[out]) {
             not_a_program |= !sel.worker; // its fetch shader does not decode (GetProgram)
             key.stage_hashes[out] = 0;
@@ -652,6 +697,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 #endif
         }
     }
+    // BB_SHADER_V2=on: replace the pair with v2 modules when the whole draw-state gate agrees;
+    // otherwise the old modules (and their pipeline key) stay and the refusal is counted.
+    TryV2Stages(sel);
     return true;
 }
 
@@ -667,6 +715,10 @@ bool PipelineCache::RefreshComputeKey() {
     }
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
+    // BB_SHADER_V2=on: the dispatch's program through the v2 translator, when the plan's resources
+    // are the ones the compute binder rebuilds from the dispatch's user data. A refusal leaves the
+    // old selection (and its key) as it was.
+    ShaderV2Compute::TryStage(sel, cs, cs_params.code, instance, compute_key.value);
     return true;
 }
 

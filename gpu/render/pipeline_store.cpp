@@ -16,8 +16,11 @@
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "render/blob_store.h"
+#include "render/driver_pcache.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_store.h"
+#include "render/shader_capture.h"
+#include "render/shader_v2.h"
 #include "shader/info.h"
 #include "shader/specialization.h"
 #include "vulkan/instance.h"
@@ -92,6 +95,7 @@ void SaveCompute(const ComputePipelineKey& key, const ComputePipeline::Serializa
 
 void SaveGraphics(const GraphicsPipelineKey& key, u64 hash,
                   const GraphicsPipeline::SerializationSupport& sdata) {
+    // A v2 entry names its modules on disk (ShaderV2ModuleKey); it is written like any other.
     SavePipeline(key, sdata, 0, fmt::format("g_{:#018x}", hash));
 }
 
@@ -125,6 +129,53 @@ void SaveShaderInput(std::vector<u8>&& input, u64 pgm_hash, size_t perm_idx) {
         return;
     }
     Store().Save(BbCache::BlobType::ShaderInput, BinaryName(pgm_hash, perm_idx), std::move(input));
+}
+
+void SaveShaderV2Module(const Shader::Info& info, u32 sw_stage, u64 stage_state,
+                        std::vector<u32>&& spirv,
+                        const std::vector<ShaderV2::DescriptorBinding>& descriptors,
+                        const ShaderV2::FragmentInterface& interp) {
+    if (!Store().IsOpened()) {
+        return;
+    }
+    const u64 key = ShaderV2ModuleKey(ShaderV2::StageHash(info.pgm_hash, sw_stage, stage_state));
+    Serialization::Archive ar;
+    Serialization::Writer writer{ar};
+    writer.Write(ShaderV2ModuleVersion);
+    writer.Write(u64(info.pgm_hash));
+    writer.Write(sw_stage);
+    writer.Write(stage_state);
+    writer.Write(interp.inputs);
+    writer.Write(interp.locations.data(), interp.locations.size() * sizeof(u32));
+    writer.Write(descriptors);
+    writer.Write(spirv);
+    Store().Save(BbCache::BlobType::ShaderV2Module, fmt::format("{:#018x}", key), ar.TakeOff());
+}
+
+bool ParseShaderV2Module(std::vector<u8>&& data, V2Module& module) {
+    Serialization::Archive ar{std::move(data)};
+    Serialization::Reader reader{ar};
+    u32 version{};
+    reader.Read(version);
+    if (version != ShaderV2ModuleVersion) {
+        return false; // another v2 build's: its key names a different module anyway
+    }
+    u64 pgm_hash{};
+    u32 sw_stage{};
+    u64 stage_state{};
+    reader.Read(pgm_hash);
+    reader.Read(sw_stage);
+    reader.Read(stage_state);
+    reader.Read(module.interp.inputs);
+    reader.Read(module.interp.locations.data(), module.interp.locations.size() * sizeof(u32));
+    reader.Read(module.descriptors);
+    reader.Read(module.spirv);
+    // SPIR-V starts with its magic number and a 5-word header; anything else is a damaged file.
+    if (module.spirv.size() < 5 || module.spirv[0] != 0x07230203u) {
+        throw Serialization::CorruptData{"damaged v2 SPIR-V in the shader cache"};
+    }
+    module.key = ShaderV2ModuleKey(ShaderV2::StageHash(pgm_hash, sw_stage, stage_state));
+    return true;
 }
 
 } // namespace PipelineStore
@@ -162,6 +213,7 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
     writer.Write(tcs);
     writer.Write(tes);
     writer.Write(fragment);
+    writer.Write(v2_backing.data(), sizeof(v2_backing));
 }
 
 bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
@@ -177,10 +229,15 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
     if (!ar.IsEoS()) {
         reader.Read(fragment);
     }
+    // Version 7: the old permutation behind each v2 stage.
+    if (!ar.IsEoS()) {
+        reader.Read(v2_backing.data(), sizeof(v2_backing));
+    }
     return true;
 }
 
-bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
+bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
+                                      const Shader::StageSpecialization** spec_out) {
     auto program = std::make_unique<Program>();
     Shader::StageSpecialization spec{};
     spec.info = &program->info;
@@ -239,7 +296,13 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             module = it->module;
         }
     }
+    spec.info = &it_pgm.value()->info; // not the loaded program's temporary Info
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
+    if (spec_out) {
+        // The specialization this key's stage resolves to; equal specializations share a module,
+        // so the stored one describes the module whichever index it was first loaded at.
+        *spec_out = &it_pgm.value()->modules[perm_idx].spec;
+    }
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
     return true;
@@ -283,6 +346,12 @@ std::optional<size_t> PipelineCache::AdoptImportedPermutation(std::vector<u8>&& 
     PipelineStore::SaveShaderMeta(info, spec, HashCombine(info.pgm_hash, idx), idx);
     PipelineStore::SaveShaderBinary(std::move(spv), info.pgm_hash, idx);
     if (!input.empty()) {
+        // The record names the permutation it was made for; the adopted one has another index.
+        BbShaderCapture::Input record;
+        if (BbShaderCapture::ReadInput(input, record)) {
+            record.perm_idx = idx;
+            input = BbShaderCapture::WriteInput(record);
+        }
         PipelineStore::SaveShaderInput(std::move(input), info.pgm_hash, idx);
     }
     spec.info = &program.info;
@@ -323,6 +392,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
     // An entry left half loaded must not lend its stages to this one.
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
+    sel.v2_descriptors.fill(nullptr);
     sel.fetch_shader.reset();
     sel.graphics_key.Deserialize(ar);
     GraphicsPipeline::SerializationSupport sdata{};
@@ -336,9 +406,41 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
         return false;
     }
 
+    // A v2 pipeline is only usable when this run has the translator on and the modules loaded;
+    // a run without it leaves the entry to the runs that have them (the cache holds both).
+    if (sel.graphics_key.v2_stages != 0 && !ShaderV2::Enabled()) {
+        return false;
+    }
+
     for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
         const u64 hash = sel.graphics_key.stage_hashes[stage];
         if (!hash) {
+            continue;
+        }
+        if ((sel.graphics_key.v2_stages & (1u << stage)) != 0) {
+            // The key names the v2 module; the stage's old permutation (v2_backing) is loaded
+            // for the Program::info the rasterizer refreshes and reads every draw (fetch shader
+            // attributes, special buffers). The old module loaded with it stays the fallback for
+            // draws the pair gate refuses.
+            const u64 backing = sdata.v2_backing[stage];
+            if (!backing) {
+                return false;
+            }
+            std::vector<u8> meta;
+            Store().Load(BbCache::BlobType::ShaderMeta, MetaName(backing), meta);
+            if (meta.empty()) {
+                return false;
+            }
+            Serialization::Archive meta_ar{std::move(meta)};
+            if (!LoadPipelineStage(meta_ar, stage)) {
+                return false;
+            }
+            const V2ProgramModule* v2 = FindV2ModuleByKey(hash);
+            if (v2 == nullptr) {
+                return false; // its module is not in the cache: translated when drawn
+            }
+            sel.modules[stage] = v2->module;
+            sel.v2_descriptors[stage] = &v2->descriptors;
             continue;
         }
         std::vector<u8> meta;
@@ -356,16 +458,19 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, std::vector
     jobs.emplace_back(sel.graphics_key,
                       [this, key = sel.graphics_key, infos = sel.infos,
                        runtime_infos = sel.runtime_infos, fetch = sel.fetch_shader,
-                       modules = sel.modules, sdata = std::move(sdata)]() mutable {
+                       modules = sel.modules, v2_descriptors = sel.v2_descriptors,
+                       sdata = std::move(sdata)]() mutable {
                           return std::make_unique<GraphicsPipeline>(
                               instance, scheduler, desc_heap, profile, key, *pipeline_cache,
-                              infos, runtime_infos, fetch, modules, sdata, true);
+                              infos, runtime_infos, fetch, modules, sdata, true, v2_descriptors);
                       });
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
+    sel.v2_descriptors.fill(nullptr);
     sel.fetch_shader.reset();
     return true;
 }
+
 
 namespace {
 /// The cache's header: a tag and the versions; the device profile follows.
@@ -387,6 +492,15 @@ void PipelineCache::DropPreloaded() {
     // preloaded is kept.
     graphics_pipelines.clear();
     compute_pipelines.clear();
+    ForgetRemembered();
+    {
+        std::unique_lock lk{v2_mutex};
+        for (auto& [_, module] : v2_modules) {
+            instance.GetDevice().destroyShaderModule(module.module);
+        }
+        v2_modules.clear();
+        v2_checked.clear();
+    }
     std::unordered_set<VkShaderModule> modules;
     for (const auto& [_, program] : program_cache) {
         if (!program) {
@@ -441,6 +555,45 @@ void PipelineCache::WarmUp() {
     }
 
     u32 num_pipelines = 0, num_total = 0, num_damaged = 0;
+    // BB_SHADER_V2=on: the modules the pipeline keys name, before the keys themselves (a key
+    // with v2_stages is only loaded when its modules are there).
+    u32 num_v2_modules = 0;
+    if (ShaderV2::Enabled()) {
+        Store().ForEachBlob(BbCache::BlobType::ShaderV2Module, [&](std::vector<u8>&& data) {
+            try {
+                PipelineStore::V2Module loaded{};
+                if (!PipelineStore::ParseShaderV2Module(std::move(data), loaded)) {
+                    return;
+                }
+                {
+                    std::shared_lock lk{v2_mutex};
+                    if (v2_modules.contains(loaded.key)) {
+                        return; // two files of one module: the first one wins
+                    }
+                }
+                auto [result, module] = instance.GetDevice().createShaderModule(
+                    {.codeSize = loaded.spirv.size() * sizeof(u32), .pCode = loaded.spirv.data()});
+                if (result != vk::Result::eSuccess) {
+                    throw Serialization::CorruptData{"cached v2 SPIR-V rejected by the driver"};
+                }
+                SetObjectName(instance.GetDevice(), module,
+                              fmt::format("v2_{:#018x}", loaded.key));
+                std::unique_lock lk{v2_mutex};
+                v2_modules.emplace(loaded.key, V2ProgramModule{module,
+                                                               std::move(loaded.descriptors),
+                                                               loaded.interp});
+                v2_checked.insert(loaded.key);
+                ++num_v2_modules;
+            } catch (const std::exception& e) {
+                if (num_damaged++ == 0) {
+                    LOG_WARNING(Render, "Pipeline cache: damaged entry ({})", e.what());
+                }
+            }
+        });
+        if (num_v2_modules != 0) {
+            std::printf("Pipeline cache: %u v2 shader modules preloaded\n", num_v2_modules);
+        }
+    }
     std::vector<PreloadJob> jobs;
     Store().ForEachBlob(BbCache::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
         ++num_total;
@@ -542,6 +695,9 @@ void PipelineCache::WarmUp() {
 }
 
 void PipelineCache::Sync() {
+    if (driver_pcache) {
+        driver_pcache->SaveNow();
+    }
     Store().Close();
 }
 

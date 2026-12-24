@@ -22,13 +22,19 @@ import reads it from the player's own dump (`dvdroot_ps4/shader/*.dcx` and `eboo
 1. The pipeline cache preloads as before and writes this GPU's profile.
 2. `bb-probe --import-shaders` runs as a separate, niced process: it translates the pack's
    programs the cache does not have yet with that profile (into `<cache>/import`). In its own
-   process the recorded guest memory can be mapped at its addresses. A compiler crash ends only a
-   child; that program is remembered in `import.failed` and skipped.
-3. The game merges the folder a few programs a frame (2 ms budget). Graphics pipelines are created
+   process the recorded guest memory can be mapped at its addresses. On Linux the work is split
+   between forked translators (one per CPU, `BB_IMPORT_THREADS`; `BB_IMPORT_PARALLEL=0` keeps the
+   old single process): a shared queue hands out programs and cache inputs, a compiler crash ends
+   only that translator, its program is remembered in `import.failed` and another one goes on.
+   When the game compiles a shader the import has not reached, it writes the program's hash to
+   `<cache>/import.priority`; the translators take that program next.
+3. The game merges the folder a few programs a frame (16 ms while the game still loads, 2 ms in
+   the level). Graphics pipelines are created
    on the compiler's threads; when the game needs one still queued, it builds that one at once.
    Programs the game translated meanwhile keep the game's own permutation numbers; the pack's
    permutations of them join after those (renumbered, their pipeline keys rewritten to match;
-   before 2026-10-27 they were dropped and compiled again in the level).
+   before 2026-10-27 they were dropped and compiled again in the level). A cache import may hold
+   only some of a program's permutations: each one is merged by the index its file names.
 4. A cache of another build is not lost (Linux): `BlobStore::Clear` keeps its `*.meta` and `*.key`
    in `previous/`, and the next import first merges them into the pack (MergeMetas, as for another
    player's metadata) and imports the result once.
@@ -50,8 +56,20 @@ From a cache that has played through the game (the more areas, the more it cover
 
     out/bb-probe --export-shader-recipes user/cache/CUSA03173 ../game_files/CUSA03173 shader_recipes.bin
 
-The import runs on Linux and Windows (a child process; on Windows a program the translator
-crashed on is remembered in `import.failed`). `BB_SHADER_RECIPES=` (empty) turns it off.
+The import runs on Linux and Windows (a child process; on Windows it translates the recipes in
+one process, as before, and a program the translator crashed on is remembered in
+`import.failed`). `BB_SHADER_RECIPES=` (empty) turns it off.
+
+Before the first run the pack can be translated offline, without the game:
+
+    out/bb-probe --precompile ../game_files/CUSA03173
+
+It reads this GPU's profile from `<user>/cache/CUSA03173/profile.bin` (`BB_GPU_USER_DIR`; the
+second argument overrides the cache folder), translates the pack and every cache input that has
+no SPIR-V, and merges the result into the cache. Start the game once first so it writes the
+profile (or use the cache of a previous session). On Windows the import translates the pack and the cache inputs in one process (no fork); the
+serial fallback remains if after it some cache inputs still have no SPIR-V, and `--precompile`
+then returns 1.
 
 ## Adding other players' caches
 

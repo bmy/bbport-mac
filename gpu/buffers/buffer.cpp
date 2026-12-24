@@ -4,6 +4,7 @@
 #include "shim/bb_env.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -13,6 +14,7 @@
 
 #include "bbport_guest_memory.h"
 #include "bbport_toggles.h"
+#include "buffers/vram_pressure.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "vulkan/instance.h"
@@ -166,13 +168,47 @@ void BufferAllocation::Create(vk::BufferCreateInfo& create_info, MemoryType type
         const VkBufferCreateInfo vk_info = create_info;
         VkBuffer handle{};
         BbStats::VkMemTimer timer{BbStats::t_vk_alloc, BbStats::n_vk_alloc};
-        const VkResult result =
-            vmaCreateBuffer(allocator, &vk_info, &alloc_info, &handle, &allocation, out_info);
+        // BB_VRAM_ALLOC_LIMIT_MB applies to mirrors too: a VramOnlyScope allocation then fails
+        // instead of reaching VMA (the mirror waits for room, as on a smaller card).
+        VkResult result =
+            type == MemoryType::DeviceLocal && VramPressure::TestFull(create_info.size)
+                ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                : vmaCreateBuffer(allocator, &vk_info, &alloc_info, &handle, &allocation, out_info);
+        const bool out_of_memory = result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                                   result == VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (out_of_memory && !vram_only && type == MemoryType::DeviceLocal &&
+            VramPressure::FallbackEnabled()) {
+            // The caches make room: copies to VRAM wait, stale ones go back, retired mirrors the
+            // GPU finished with are freed on the next maintenance pass. The buffer itself moves to
+            // system memory, where the GPU reads it over the bus: slower, but the game goes on
+            // (as PR #206 did for the guest blocks).
+            VramPressure::NoteOutOfMemory();
+            VmaAllocationCreateInfo fallback = alloc_info;
+            fallback.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            fallback.preferredFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            fallback.flags |= VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+            result = vmaCreateBuffer(allocator, &vk_info, &fallback, &handle, &allocation, out_info);
+            if (result == VK_SUCCESS) {
+                VramPressure::NoteFallback(create_info.size);
+                static std::atomic<std::uint32_t> printed{0};
+                const std::uint32_t now = BbStats::coarse_second.load(std::memory_order_relaxed);
+                if (now != printed.load(std::memory_order_relaxed)) {
+                    printed.store(now, std::memory_order_relaxed);
+                    std::printf("Buffer: VRAM full: %llu MiB in system memory (slower), "
+                                "%llu MiB so far\n",
+                                (unsigned long long)(create_info.size >> 20),
+                                (unsigned long long)(VramPressure::FallbackBytes() >> 20));
+                }
+            }
+        }
         if (result != VK_SUCCESS && vram_only) {
             allocation = VK_NULL_HANDLE; // no room in VRAM: the caller does without (Buffer::Valid)
             return;
         }
-        ASSERT_MSG(result == VK_SUCCESS, "buffer allocation: {}",
+        ASSERT_MSG(result == VK_SUCCESS, "buffer allocation: {} (VRAM full: textures evicted, "
+                   "copies to VRAM paused; set BB_VRAM_LIMIT_MB lower to play on less, or "
+                   "BB_VRAM_FALLBACK=1 is on by default)",
                    vk::to_string(vk::Result{result}));
         buffer = handle;
     }
@@ -218,6 +254,7 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
             mapped_data = {static_cast<u8*>(alloc_info.pMappedData), size_bytes};
         }
         is_coherent = flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        device_local = flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         // Big ones by name (what the port keeps in VRAM: 2 GB cards run short).
         if (size_bytes >= (u64{16} << 20)) {
             std::printf("Buffer: %.*s %llu MiB, %s\n", int(debug_name.size()), debug_name.data(),

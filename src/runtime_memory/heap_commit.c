@@ -90,9 +90,9 @@ int runtime_memory_commit(uint64_t phys, uint64_t size) {
         /* Private regions: the allocation's region holds it all; the piece's pages get imported. */
         const Region *pr=region_at(phys,&next);
         if (!(deferred_end>deferred_phys) || phys<deferred_phys || phys+size>deferred_end || !pr ||
-            pr->fd!=CHUNK_PRIVATE || phys+size>pr->phys+pr->size) { write_unlock(); return -1; }
+            pr->fd!=CHUNK_PRIVATE || phys+size>pr->phys+pr->size) { release_pre_chunks(); write_unlock(); return -1; }
         const uintptr_t va=pr->va+(phys-pr->phys);
-        if (private_import(phys,size,(void *)va)) { write_unlock(); return -1; }
+        if (private_import(phys,size,(void *)va)) { release_pre_chunks(); write_unlock(); return -1; }
         queue_hook(HOOK_UNMAP,va,size);
         queue_hook(HOOK_MAP,va,size);
         write_unlock();
@@ -102,7 +102,7 @@ int runtime_memory_commit(uint64_t phys, uint64_t size) {
     }
     if (!(deferred_end>deferred_phys) || phys<deferred_phys || phys+size>deferred_end || !size ||
         size%PAGE || phys%PAGE || region_at(phys,&next) || next<phys+size || region_count==MAX_REGIONS) {
-        write_unlock(); return -1;
+        release_pre_chunks(); write_unlock(); return -1;
     }
     /* Pages the memfd allocated there (the reservation was touched after all): kept. */
     int touched=0;
@@ -116,7 +116,7 @@ int runtime_memory_commit(uint64_t phys, uint64_t size) {
     unsigned char *saved=NULL;
     if (touched) {
         saved=malloc(size);
-        if (!saved || pread(pool_fd,saved,size,(off_t)phys)!=(ssize_t)size) { free(saved); write_unlock(); return -1; }
+        if (!saved || pread(pool_fd,saved,size,(off_t)phys)!=(ssize_t)size) { free(saved); release_pre_chunks(); write_unlock(); return -1; }
     }
     add_region(phys,size);
     const Region *r=region_at(phys,&next);
@@ -144,7 +144,7 @@ int runtime_memory_commit(uint64_t phys, uint64_t size) {
     }
     if (!r || r->fd<0) {
         /* No chunk (add_region left the range to the memfd): as it was. */
-        free(saved); write_unlock(); return -1;
+        free(saved); release_pre_chunks(); write_unlock(); return -1;
     }
     if (saved) { memcpy(backing_base+phys,saved,size); free(saved); }
 #ifndef __APPLE__ /* bbport (macOS): no hole punching; the backing view is the chunk now */
@@ -199,7 +199,10 @@ static void discard_locked(uint64_t phys, uint64_t size) {
 void runtime_memory_discard_direct(uint64_t phys, uint64_t size) {
 #ifdef _WIN32
     write_lock();
-    discard_locked(phys,size);
+    /* Committed again meanwhile (a new region there): its pages are the new owner's. */
+    uint64_t next;
+    const Region *r=region_at(phys,&next);
+    if (r ? r->fd==CHUNK_PRIVATE : next>=phys+size) discard_locked(phys,size);
     write_unlock();
 #else
     (void)phys; (void)size; /* the memfd's hole is there already */

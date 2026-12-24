@@ -105,6 +105,8 @@ if [[ ${1:-} == --test ]]; then
     out/runtime-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_file_mods.c src/runtime_remote.c -o out/file-mods-test
     out/file-mods-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_update_overlay.c src/runtime_remote.c -o out/update-overlay-test
+    out/update-overlay-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_sema.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/sema-test
     out/sema-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I. -Isrc tests/test_online.c "${runtime[@]}" out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/online-test
@@ -113,4 +115,18 @@ if [[ ${1:-} == --test ]]; then
     out/content-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_trophy.c src/runtime_trophy.c -o out/trophy-test
     out/trophy-test out/trophy_test_tmp
+    # The GPU library's tests that need no Vulkan device (gpu/CMakeLists.txt), then the scripts'.
+    # Not here: image-spares-test (a Vulkan device), camera-motion-test and
+    # translation-memory-test (failing: docs/TESTS.md).
+    gpu_tests=(trophy-test motion-history-test motion-shader-test ui-composition-test cp-decoder-test
+               fx-init-clear-test effect-flags-test guest-memory-type-test settings-test
+               camera-matrices-test scene-resolution-test taa-shader-test shader-corpus-test
+               srt-walker-fault-test upscaler-support-test shader-scan-test gcn-spirv-test)
+    ninja -C out/gpu "${gpu_tests[@]}" > out/gpu-tests-build.log 2>&1 ||
+        { echo "GPU library tests did not build (out/gpu-tests-build.log)" >&2; exit 1; }
+    for test in "${gpu_tests[@]}"; do
+        out/gpu/$test > "out/$test.log" 2>&1 || { echo "FAIL: $test (out/$test.log)" >&2; exit 1; }
+    done
+    echo "PASS: ${#gpu_tests[@]} GPU library tests"
+    python3 -m unittest discover -s tests -p 'test_*.py' -q
 fi

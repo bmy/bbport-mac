@@ -8,7 +8,7 @@
 namespace BbGuestMemory::detail {
 /// A type the guest memory may use: AMD's device-uncached types exactly when asked for.
 bool TypeAllowed(vk::MemoryPropertyFlags flags) {
-    return bool(flags & vk::MemoryPropertyFlagBits::eDeviceUncachedAMD) == uncached;
+    return impl::Allowed(static_cast<VkMemoryPropertyFlags>(flags), uncached);
 }
 
 /// bbport BB_GUEST_VRAM (experiment): direct memory in VRAM the CPU maps through the PCI BAR
@@ -64,24 +64,36 @@ bool ChunkInVram(u64 phys, u64 size) {
 }
 
 std::uint32_t FindType(std::uint32_t bits, bool in_vram) {
-    if (in_vram) {
-        const auto want = vk::MemoryPropertyFlagBits::eHostVisible |
-                          vk::MemoryPropertyFlagBits::eDeviceLocal;
-        for (std::uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
-            if ((bits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & want) == want) {
-                return i;
-            }
+    const GuestType type = PickGuestMemoryType(memory_properties, bits, RelaxedGuestTypes(),
+                                               uncached, in_vram, PreferDeviceLocalGuestType());
+    if (type.source == GuestTypeSource::IntegratedCached ||
+        type.source == GuestTypeSource::IntegratedVisible) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 4) {
+            // An iGPU's DEVICE_LOCAL host-visible memory is its system memory; with
+            // BB_GUEST_TYPE_DEVICE_LOCAL=1 the type is chosen even where a cached one exists
+            // (the Deck's BAR window), so do not present that as the iGPU's only memory (#406).
+            std::printf("Guest memory: guest memory in a DEVICE_LOCAL host-visible type %u (%s)%s\n",
+                        type.index,
+                        PreferDeviceLocalGuestType()
+                            ? "forced by BB_GUEST_TYPE_DEVICE_LOCAL"
+                            : "the integrated GPU's system memory (no ordinary host-cached type)",
+                        type.source == GuestTypeSource::IntegratedVisible
+                            ? " (no HOST_CACHED flag; its CPU speed is measured at startup)"
+                            : "");
         }
     }
-    const auto want = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached;
-    for (std::uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
-        const auto flags = memory_properties.memoryTypes[i].propertyFlags;
-        if ((bits & (1u << i)) && (flags & want) == want &&
-            !(flags & vk::MemoryPropertyFlagBits::eDeviceLocal) && TypeAllowed(flags)) {
-            return i;
-        }
-    }
-    return ~0u;
+    return type.index;
+}
+
+bool RelaxedGuestTypes() {
+    static const bool forced = bb_env_on("BB_GUEST_TYPE_DEVICE_LOCAL");
+    return integrated || forced;
+}
+
+bool PreferDeviceLocalGuestType() {
+    static const bool on = bb_env_on("BB_GUEST_TYPE_DEVICE_LOCAL");
+    return on;
 }
 
 /// Uses of a chunk's buffer. With the layer's memory module the chunk buffers are what the GPU
@@ -174,6 +186,7 @@ bool Usable(const Vulkan::Instance& instance) {
     static const bool usable = [&] {
         device = instance.GetDevice();
         memory_properties = instance.GetPhysicalDevice().getMemoryProperties();
+        integrated = instance.IsIntegrated();
         uncached = instance.IsGuestUncached();
         if (uncached) {
             std::printf("Guest memory: the GPU reads it uncached (BB_GUEST_UNCACHED=1, "
@@ -347,19 +360,21 @@ std::vector<std::uint32_t> RetiredChunks() {
     return indices;
 }
 
-void DestroyRetiredChunks() {
+std::function<void()> TakeDroppedChunks() {
     std::vector<Chunk*> chunks_now;
     {
         std::scoped_lock lk{mutex};
         chunks_now.swap(dropped_chunks);
     }
-    for (Chunk* chunk : chunks_now) {
-        device.destroyBuffer(chunk->buffer);
-        device.freeMemory(chunk->memory);
-        // Windows: the pages the import held go back to the system now that it let them go.
-        runtime_memory_discard_direct(chunk->phys, chunk->size);
-        delete chunk;
-    }
+    return [chunks_now = std::move(chunks_now)] {
+        for (Chunk* chunk : chunks_now) {
+            device.destroyBuffer(chunk->buffer);
+            device.freeMemory(chunk->memory);
+            // Windows: the pages the import held go back to the system now that it let them go.
+            runtime_memory_discard_direct(chunk->phys, chunk->size);
+            delete chunk;
+        }
+    };
 }
 
 WrittenBinding::WrittenBinding(bool written) : previous{written_binding} {

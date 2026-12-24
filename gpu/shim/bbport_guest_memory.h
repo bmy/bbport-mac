@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 #include "vulkan/vk_common.h"
 
@@ -58,9 +59,11 @@ bool Widen(std::uint64_t phys, std::uint64_t size);
 void SetPagedRead(bool on);
 
 /// Chunk indices (Chunk::index) given back at least 3 s ago (a heap's piece, BB_HEAP_GROW): the
-/// buffer cache drops its buffers over them, then calls DestroyRetiredChunks.
+/// buffer cache drops its buffers over them, then destroys them with TakeDroppedChunks.
 std::vector<std::uint32_t> RetiredChunks();
-void DestroyRetiredChunks();
+/// The chunks RetiredChunks let go: the function returned destroys them. 3 s is only when
+/// they go; Vulkan needs every command using them done (run it once the GPU finished the tick).
+std::function<void()> TakeDroppedChunks();
 
 /// Lazy guest memory: the game's memory imported where the GPU uses it.
 bool Lazy();

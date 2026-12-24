@@ -221,6 +221,16 @@ void ApplyHotEffects(bool force, u64 fresh = 0) {
                 // Preserve that restriction instead of overriding the game's safety flag.
                 want = BbEffectFlags::SsaoEnabled(
                     {reinterpret_cast<const u8*>(object), 0x29a0}, want != 0);
+            } else if (flag.effect == 5) {
+                // Based on bloodborne-mac/bloodborne-runtime@e8e14a3 by Pablo Souza: a secondary
+                // renderer attaches its owner at +0x1b90 and clears dynamic shadows; re-enabling
+                // them there leaves its GX worker without a shadow context.
+                std::uint64_t owner = 0;
+                if (runtime_memory_is_mapped(object + 0x1b90, sizeof(owner))) {
+                    std::memcpy(&owner, reinterpret_cast<const void*>(object + 0x1b90),
+                                sizeof(owner));
+                }
+                want &= owner == 0;
             }
             auto* byte = reinterpret_cast<volatile u8*>(object + flag.offset);
             if (force || *byte != want) {

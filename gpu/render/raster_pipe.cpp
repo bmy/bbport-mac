@@ -4,6 +4,7 @@
 // (dirty registers, user data, constants) and stage B (draw recording thread) records it.
 
 #include "render/raster_internal.h"
+#include "render/shader_v2.h"
 #include "shim/bb_env.h"
 
 namespace Vulkan {
@@ -67,7 +68,10 @@ bool Rasterizer::DrawPipeWanted() {
 }
 
 bool Rasterizer::UseDrawPipe() const {
-    return draw_pipe && !host_markers_enabled && !BbToggle::Disabled(BbToggle::DrawPipeline);
+    // BB_SHADER_V2=verify finishes the GPU per verified draw: the recording thread would make the
+    // registers and the scratch targets change under it, so the draw is recorded here.
+    return draw_pipe && !ShaderV2::Verify() && !host_markers_enabled &&
+           !BbToggle::Disabled(BbToggle::DrawPipeline);
 }
 
 bool Rasterizer::OnStageA() const {
@@ -349,10 +353,19 @@ bool RingTraceOn() {
     return on;
 }
 /// Constants already in the ring with the same bytes are bound there again instead of copied over
-/// the bus once more (on by default since 2026-10-28: +0.7 % AMD, with the copy filter +2.5 %
-/// RTX 5060; BB_RING_DEDUP=0 off). Experiment bit 8192 inverts it while the game runs (A/B).
-bool RingDedupOn() {
-    static const bool on = !bb_env_off("BB_RING_DEDUP");
+/// the bus once more. On by default on discrete GPUs (+0.7 % AMD, with the copy filter +2.5 %
+/// RTX 5060); off on integrated ones, where the bus is the system's RAM and the hashing cost was
+/// measured at -1.27 us a draw (Steam Deck, 2026-10-30). BB_RING_DEDUP=0/1 forces it. Experiment
+/// bit 8192 inverts it while the game runs (A/B).
+bool RingDedupOn(const Instance& instance) {
+    static const int forced = [] {
+        const char* env = bb_env("BB_RING_DEDUP");
+        if (!env || !*env) {
+            return -1;
+        }
+        return env[0] == '1' ? 1 : env[0] == '0' ? 0 : -1;
+    }();
+    const bool on = forced >= 0 ? forced == 1 : !instance.IsIntegrated();
     return on != BbToggle::Experiment(8192);
 }
 } // namespace
@@ -445,7 +458,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
-        if (!source && address != 0 && RingDedupOn()) {
+        if (!source && address != 0 && RingDedupOn(instance)) {
             return CopyRingDeduplicated(index, address, size, alignment, out);
         }
         const auto offset = constant_ring->Allocate(size, alignment);
@@ -697,6 +710,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         pipe_touched.all = true;
         dirty.Clear();
         pipe_synced = true;
+        pipeline_cache.ForgetSelection();
     }
     std::array<u16, Gcn::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
@@ -940,6 +954,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         std::memcpy(out, &liverpool->regs, sizeof(Gcn::Regs));
         out += sizeof(Gcn::Regs);
     }
+    pipeline_cache.NoteRegsSent(dirty);
     dirty.Clear();
     draw_pipe->Commit(static_cast<u32>(out - start), resolve);
     PrintPipeStats();

@@ -14,9 +14,12 @@
 #include "render/scheduler.h"
 #include "shader/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader/backend/spirv/emit_spirv_quad_rect.h"
+#include "shader/abi_v2/spec_constants.h"
+#include "shader/abi_v2/spec_constants.h"
 #include "shader/info.h"
 #include "shader/resource.h"
 #include "render/pipeline_cache.h"
+#include "render/driver_pcache.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
 
@@ -68,12 +71,75 @@ Pipeline::~Pipeline() = default;
 void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                              const std::string& debug_name) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
+    // A V# stored in a guest constant table is read at run time through the table pointer at
+    // ConstantTableBindingBase + the user-data SGPR (spirv_resource.cpp ConstantVar; BufferStride
+    // uses it for an indexed buffer's stride). The table binder resolves the V# itself, but the
+    // module also names that binding, so the layout must declare it. One entry per SGPR, shared
+    // by stages that use the same one.
+    boost::container::small_vector<std::pair<u32, vk::ShaderStageFlags>, 16> v2_tables;
     u32 binding{};
+    u32 descriptors{};
     for (const Shader::Info* stage : stages) {
         if (!stage) {
             continue;
         }
         const auto stage_bit = SwStageBits[u32(stage->sw_stage)];
+        // BB_SHADER_V2=on: the stage's layout is the v2 ABI's: set 0, the Plan resources at
+        // their slots and its flattened user data as a storage buffer above the old backend's
+        // bindings (ShaderV2::BindingBase), so a mixed pair never aliases them.
+        if ((v2_stages & (1u << u32(stage->sw_stage))) != 0) {
+            bindings.push_back({
+                .binding = ShaderV2::UserDataBinding(u32(stage->sw_stage)),
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1,
+                .stageFlags = stage_bit,
+            });
+            ++descriptors;
+            // The module's own resources: binding = Plan slot, the type the generator picked.
+            for (const auto& descriptor : v2_descriptors[u32(stage->sw_stage)]) {
+                bindings.push_back({
+                    .binding = descriptor.binding,
+                    .descriptorType =
+                        descriptor.kind == ShaderV2::DescriptorKind::Sampler
+                            ? vk::DescriptorType::eSampler
+                            : descriptor.kind == ShaderV2::DescriptorKind::SampledImage
+                                  ? vk::DescriptorType::eSampledImage
+                                  : descriptor.kind == ShaderV2::DescriptorKind::StorageImage
+                                        ? vk::DescriptorType::eStorageImage
+                                        : vk::DescriptorType::eStorageBuffer,
+                    .descriptorCount = 1,
+                    .stageFlags = stage_bit,
+                });
+                ++descriptors;
+                if (descriptor.kind != ShaderV2::DescriptorKind::StorageBuffer) {
+                    continue;
+                }
+                for (u32 i = 0; i < descriptor.dwords && i < descriptor.source.size(); ++i) {
+                    if ((descriptor.table_mask & (1u << i)) == 0) {
+                        continue;
+                    }
+                    const u32 table_binding =
+                        Shader::AbiV2::ConstantTableBinding(
+                            stage->sw_stage == Shader::SwStage::Vertex, descriptor.source[i]);
+                    const auto it = std::find_if(v2_tables.begin(), v2_tables.end(),
+                                                 [table_binding](const auto& entry) {
+                                                     return entry.first == table_binding;
+                                                 });
+                    if (it == v2_tables.end()) {
+                        v2_tables.emplace_back(table_binding, stage_bit);
+                    } else {
+                        it->second |= stage_bit;
+                    }
+                }
+            }
+            continue;
+        }
+        // The vertex stage's descriptors at their fixed base (Shader::Backend::VertexStart).
+        const bool vertex = stage->sw_stage == Shader::SwStage::Vertex && !is_compute;
+        const u32 before = binding;
+        if (vertex) {
+            binding = Shader::Backend::VertexUnifiedBase;
+        }
         const auto add = [&](vk::DescriptorType type, u32 count) {
             bindings.push_back({
                 .binding = binding,
@@ -82,6 +148,7 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                 .stageFlags = stage_bit,
             });
             binding += count;
+            descriptors += count;
         };
         for (size_t i = 0; i < stage->buffers.size(); ++i) {
             add(vk::DescriptorType::eStorageBuffer, 1);
@@ -94,8 +161,20 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
         for (size_t i = 0; i < stage->samplers.size(); ++i) {
             add(vk::DescriptorType::eSampler, 1);
         }
+        if (vertex) {
+            binding = before;
+        }
     }
-    uses_push_descriptors = binding < instance.MaxPushDescriptors();
+    for (const auto& [table_binding, table_stages] : v2_tables) {
+        bindings.push_back({
+            .binding = table_binding,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = table_stages,
+        });
+        ++descriptors;
+    }
+    uses_push_descriptors = descriptors < instance.MaxPushDescriptors();
     const auto device = instance.GetDevice();
     auto [set_result, set_layout] = device.createDescriptorSetLayoutUnique({
         .flags = uses_push_descriptors ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
@@ -237,9 +316,17 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
                                  const Shader::Info& info, vk::ShaderModule module,
-                                 SerializationSupport& sdata, bool preloading)
+                                 SerializationSupport& sdata, bool preloading,
+                                 const std::vector<ShaderV2::DescriptorBinding>* v2_descriptors_)
     : Pipeline{instance, scheduler, desc_heap, profile, true}, compute_key{compute_key_} {
     stages[u32(Shader::SwStage::Compute)] = &info;
+    // Before the layouts: a v2 module's bindings are its Plan slots, so the old backend's
+    // per-resource bindings must not be declared for this pipeline.
+    if (v2_descriptors_ != nullptr) {
+        constexpr u32 stage = u32(Shader::SwStage::Compute);
+        v2_stages |= 1u << stage;
+        v2_descriptors[stage] = *v2_descriptors_;
+    }
     const auto debug_name = GetDebugString();
     CreateLayouts(vk::ShaderStageFlagBits::eCompute, "Compute", debug_name);
     const vk::ComputePipelineCreateInfo pipeline_ci{
@@ -252,6 +339,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
             },
         .layout = *pipeline_layout,
     };
+    std::shared_lock cache_lock{DriverPcache::CacheMutex()};
     pipeline = CheckPipeline(instance.GetDevice().createComputePipelineUnique(pipeline_cache,
                                                                               pipeline_ci),
                              preloading, "compute");
@@ -383,10 +471,17 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    std::array<const std::vector<ShaderV2::DescriptorBinding>*, MaxShaderStages> v2_descriptors_)
     : Pipeline{instance, scheduler, desc_heap, profile, false}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
+    v2_stages = key.v2_stages;
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+        if (v2_descriptors_[stage] != nullptr) {
+            v2_descriptors[stage] = *v2_descriptors_[stage];
+        }
+    }
     std::ranges::copy(infos, stages.begin());
     const auto debug_name = GetDebugString();
     CreateLayouts(AllGraphicsStageBits, "Graphics", debug_name);
@@ -466,13 +561,34 @@ GraphicsPipeline::GraphicsPipeline(
     };
 
     // Stages: the translated ones, or generated ones where the primitive needs them.
+    // BB_SHADER_V2=on: a v2 fragment module leaves the colour-export state (swizzle and format
+    // per MRT) to 56 specialization constants, supplied from the pipeline key so a preloaded
+    // pipeline gets the values of the draw that first built it.
+    const bool v2_fragment = (key.v2_stages & (1u << u32(Shader::SwStage::Fragment))) != 0;
+    std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
+    std::array<vk::SpecializationMapEntry, Shader::AbiV2::SpecConstantCount> spec_entries{};
+    vk::SpecializationInfo fragment_spec{};
+    if (v2_fragment && infos[u32(Shader::SwStage::Fragment)] &&
+        infos[u32(Shader::SwStage::Fragment)]->mrt_mask != 0) {
+        Shader::AbiV2::FillColorConstants(spec_values, key.color_buffers);
+        for (u32 id = 0; id < Shader::AbiV2::SpecConstantCount; ++id) {
+            spec_entries[id] =
+                vk::SpecializationMapEntry{id, id * u32(sizeof(u32)), u32(sizeof(u32))};
+        }
+        fragment_spec =
+            vk::SpecializationInfo{Shader::AbiV2::SpecConstantCount, spec_entries.data(),
+                                   Shader::AbiV2::SpecConstantCount * sizeof(u32),
+                                   spec_values.data()};
+    }
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages> shaders;
-    const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module) {
+    const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module,
+                               const vk::SpecializationInfo* specialization = nullptr) {
         shaders.push_back({
             .pNext = instance.IsSubgroupSize64Supported() ? &Wave64 : nullptr,
             .stage = stage,
             .module = module,
             .pName = "main",
+            .pSpecializationInfo = specialization,
         });
     };
     const auto translated = [&](Shader::SwStage stage) -> vk::ShaderModule {
@@ -503,7 +619,8 @@ GraphicsPipeline::GraphicsPipeline(
         add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, CompileSPV(sdata.tes, device));
     }
     if (const auto module = translated(Shader::SwStage::Fragment)) {
-        add_stage(vk::ShaderStageFlagBits::eFragment, module);
+        add_stage(vk::ShaderStageFlagBits::eFragment, module,
+                  v2_fragment ? &fragment_spec : nullptr);
     } else if (preloading ? !sdata.fragment.empty() : fs_info.clip_distance_emulation) {
         if (!preloading) {
             const auto& vs = runtime_infos[u32(Shader::SwStage::Vertex)].hw.vs;
@@ -581,8 +698,28 @@ GraphicsPipeline::GraphicsPipeline(
         .pDynamicState = &dynamic_info,
         .layout = *pipeline_layout,
     };
-    pipeline = CheckPipeline(device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci),
-                             preloading, "graphics");
+    std::shared_lock cache_lock{DriverPcache::CacheMutex()};
+    // Based on bloodborne-mac/bloodborne-runtime@332a775 by Pablo Souza: some drivers (MoltenVK)
+    // reject a pipeline their shaders compiled for. Keep the empty pipeline and let the cache
+    // return no pipeline (the draw is skipped) instead of stopping the game. A preloaded cache
+    // entry that is rejected is still a damaged entry: WarmUp rebuilds the cache.
+    auto result = device.createGraphicsPipelineUnique(pipeline_cache, pipeline_ci);
+    if (result.result != vk::Result::eSuccess) {
+        if (preloading) {
+            throw Serialization::CorruptData{
+                fmt::format("cached graphics pipeline rejected by the driver: {}",
+                            vk::to_string(result.result))};
+        }
+        static std::atomic<u64> rejected{0};
+        const u64 n = rejected.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || n % 256 == 0) {
+            LOG_ERROR(Render_Vulkan, "Failed to create graphics pipeline {}: {}; its draws are "
+                                     "skipped ({} rejected so far)",
+                      debug_name, vk::to_string(result.result), n);
+        }
+        return;
+    }
+    pipeline = std::move(result.value);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_name);
 }
 

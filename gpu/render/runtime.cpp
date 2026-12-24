@@ -127,11 +127,14 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size
     u64 last = offset + size - 1;
     if (access & WriteAccesses) {
         accesses.Insert(id, first, last, AccessTracker::Kind::Write);
+        unknown_write = true;
     }
     if (access & ReadAccesses) {
-        // Reads at 4 KiB granularity: ring allocations of neighbouring draws join into one
-        // range. Wider read ranges only add barriers, never drop one.
-        if (!BbToggle::Disabled(BbToggle::CoarseReadTracking)) {
+        // Reads as they are: at 4 KiB granularity (to join neighbouring ring allocations) a write
+        // next to a read in the same page waited for a barrier. inFAMOUS Second Son: 518 small
+        // dispatches a frame writing next to each other's reads, a barrier each (1.8 ms of GPU);
+        // Bloodborne 156 -> 165 FPS (PC) without them. Toggle bit 2048: the 4 KiB pages again.
+        if (BbToggle::Disabled(BbToggle::CoarseReadTracking)) {
             first &= ~u64{0xFFF};
             last |= 0xFFF;
         }
@@ -139,6 +142,30 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size
     }
     pending_stages |= stage;
     pending_writes |= access & WriteAccesses;
+}
+
+void Runtime::AccessGuestBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
+                                vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
+                                VAddr guest) {
+    const bool unknown = unknown_write;
+    AccessBuffer(buffer, offset, size, stage, access);
+    if (access & WriteAccesses) {
+        if (size == 0) {
+            return; // a write of unknown range: keep unknown_write set
+        }
+        unknown_write = unknown;
+        guest_writes.Insert(0, guest, guest + size - 1, AccessTracker::Kind::Write);
+    }
+}
+
+bool Runtime::PagedReadNeedsBarrier(VAddr address, u64 size) const {
+    static const bool precise = !bb_env_off("BB_PAGED_READ_RANGES");
+    if (!precise) {
+        return HasPendingWrites();
+    }
+    return global_write || unknown_write ||
+           (size != 0 &&
+            guest_writes.Overlaps(0, address, address + size - 1, AccessTracker::Kind::Write));
 }
 
 void Runtime::AccessGlobal(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
@@ -187,7 +214,9 @@ void Runtime::FlushBarriers() {
     pending_writes = {};
     image_barriers.clear();
     accesses.Clear();
+    guest_writes.Clear();
     global_write = false;
+    unknown_write = false;
 }
 
 bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,

@@ -385,22 +385,28 @@ bool DmaBufWorks(const Vulkan::Instance& instance) {
             return false;
         }
         const auto requirements = dev.getBufferMemoryRequirements(buffer);
-        std::uint32_t type = ~0u;
-        const auto want = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached;
-        for (std::uint32_t i = 0; i < props.memoryTypeCount && type == ~0u; ++i) {
-            const auto flags = props.memoryTypes[i].propertyFlags;
-            if ((requirements.memoryTypeBits & (1u << i)) && (flags & want) == want &&
-                !(flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
-                type = i;
-            }
+        const GuestType picked = PickGuestMemoryType(props, requirements.memoryTypeBits,
+                                                    RelaxedGuestTypes(), uncached, false,
+                                                    PreferDeviceLocalGuestType());
+        const std::uint32_t type = picked.index;
+        if (picked.source == GuestTypeSource::IntegratedCached) {
+            std::printf("Guest memory: the driver's dma-buf export in the integrated GPU's "
+                        "DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED memory type %u\n", type);
+        } else if (picked.source == GuestTypeSource::IntegratedVisible) {
+            std::printf("Guest memory: the driver's dma-buf export in the integrated GPU's "
+                        "DEVICE_LOCAL|HOST_VISIBLE memory type %u (the CPU speed check decides)\n",
+                        type);
         }
         bool ok = false;
         vk::DeviceMemory memory{};
         int fd = -1;
+        const char* why = "";
         const vk::ExportMemoryAllocateInfo export_info{
             .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
         };
-        if (type != ~0u) {
+        if (type == ~0u) {
+            why = "no HOST_VISIBLE memory type for the buffer";
+        } else {
             const auto [memory_result, allocated] = dev.allocateMemory(
                 {.pNext = &export_info, .allocationSize = requirements.size, .memoryTypeIndex = type});
             if (memory_result == vk::Result::eSuccess) {
@@ -408,6 +414,17 @@ bool DmaBufWorks(const Vulkan::Instance& instance) {
                 const auto [fd_result, exported] = dev.getMemoryFdKHR(
                     {.memory = memory, .handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT});
                 fd = fd_result == vk::Result::eSuccess ? exported : -1;
+                if (fd < 0) {
+                    static std::string text;
+                    text = "the export of memory type " + std::to_string(type) + " failed (" +
+                           vk::to_string(fd_result) + ")";
+                    why = text.c_str();
+                }
+            } else {
+                static std::string text;
+                text = "the allocation of memory type " + std::to_string(type) + " failed (" +
+                       vk::to_string(memory_result) + ")";
+                why = text.c_str();
             }
         }
         if (fd >= 0) {
@@ -422,6 +439,9 @@ bool DmaBufWorks(const Vulkan::Instance& instance) {
             if (whole != MAP_FAILED && page != MAP_FAILED) {
                 *static_cast<volatile std::uint32_t*>(page) = 0x5ca1ab1e;
                 ok = static_cast<volatile std::uint32_t*>(whole)[Offset / 4] == 0x5ca1ab1e;
+                if (!ok) {
+                    why = "the two mappings of the dma-buf disagree";
+                }
             } else if (whole != MAP_FAILED) {
                 // Offset 0 only (NVIDIA): a second mapping of the start must alias the first.
                 void* again = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -430,6 +450,11 @@ bool DmaBufWorks(const Vulkan::Instance& instance) {
                     ok = whole_only = static_cast<volatile std::uint32_t*>(whole)[0] == 0x5ca1ab1e;
                     munmap(again, 4096);
                 }
+                if (!ok) {
+                    why = "the dma-buf's second mapping does not alias the first";
+                }
+            } else {
+                why = "mmap of the dma-buf failed";
             }
             // The game's code works on this memory: an uncached CPU mapping would crawl.
             if (ok) {
@@ -458,8 +483,8 @@ bool DmaBufWorks(const Vulkan::Instance& instance) {
         }
         dev.destroyBuffer(buffer);
         if (!ok) {
-            std::printf("Guest memory: the driver's dma-buf cannot be mapped (%s)\n",
-                        fd >= 0 ? "mmap failed" : "no exportable cached system memory");
+            std::printf("Guest memory: the driver's dma-buf cannot be used (%s)\n",
+                        why[0] ? why : "the CPU speed check refused it");
         } else if (whole_only) {
             std::printf("Guest memory: the driver's dma-buf maps at offset 0 only: one chunk per "
                         "direct memory allocation\n");

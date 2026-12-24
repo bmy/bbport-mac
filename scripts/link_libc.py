@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 import struct
+from game_files import GameFiles
 from prepare import parse_self, span, unpack
 
 
@@ -78,8 +79,9 @@ def module(path):
 
 
 def link(game, out):
-    main = module(game/'eboot.bin')
-    libc = module(game/'sce_module/libc.prx')
+    files = GameFiles(game)
+    main = module(files.path('eboot.bin'))
+    libc = module(files.path('sce_module/libc.prx'))
     raw = (out/'boot.bin').read_bytes()
     magic, size, entry, ns, nr, ni, flags = unpack('<8s6Q', raw, 0)
     if magic != b'BBPROBE2':

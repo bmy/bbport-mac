@@ -27,6 +27,8 @@ const char* Extension(BlobType type) {
         return ".bin";
     case BlobType::ShaderInput:
         return ".in";
+    case BlobType::ShaderV2Module:
+        return ".v2";
     }
     return ".blob";
 }

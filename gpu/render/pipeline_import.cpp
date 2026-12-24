@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <span>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -117,6 +118,12 @@ void PipelineCache::StartShaderImport() {
     return;
 #endif
     const std::string dir = store.Directory().string();
+    // WarmUp saves the profile on its writer thread; the import process refuses to translate
+    // without it (a fresh cache would start with nothing to read). A short wait, not a stall.
+    for (int i = 0; i < 100 && !std::filesystem::exists(store.Directory() / "profile.bin", ec);
+         ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     const std::string params = fmt::format("{:x}", Shader::MotionVectors::params_address);
     const std::string positions = fmt::format("{:x}", Shader::MotionVectors::positions_address);
 #ifndef _WIN32
@@ -224,6 +231,44 @@ std::string Hex(u64 value) {
     return fmt::format("{:#018x}", value);
 }
 
+} // namespace
+
+void PipelineCache::PrioritizeShaderImport(u64 hash) {
+    if (!import || !import->running.load(std::memory_order_relaxed)) {
+        return;
+    }
+    auto& store = BbCache::BlobStore::Instance();
+    if (!store.IsOpened()) {
+        return;
+    }
+    // A small file the import process polls (shader_rebuild.cpp, RunTasks): its workers take the
+    // program next instead of finishing the queue first. Written aside and renamed: a poll may
+    // otherwise read a half-written file and take a truncated hash.
+    const fs::path path = store.Directory() / "import.priority";
+#ifndef _WIN32
+    const fs::path temp = store.Directory() / "import.priority.tmp";
+    {
+        std::ofstream out{temp, std::ios::trunc};
+        out << Hex(hash) << '\n';
+        out.close();
+        if (!out) {
+            std::error_code ec;
+            fs::remove(temp, ec);
+            return;
+        }
+    }
+    std::error_code ec;
+    fs::rename(temp, path, ec);
+    if (ec) {
+        fs::remove(temp, ec);
+    }
+#else
+    std::ofstream{path, std::ios::trunc} << Hex(hash) << '\n';
+#endif
+}
+
+namespace {
+
 std::vector<u8> ReadImportFile(const fs::path& path) {
     std::vector<u8> bytes;
     const Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read};
@@ -234,16 +279,35 @@ std::vector<u8> ReadImportFile(const fs::path& path) {
     return bytes;
 }
 
-/// A program's imported files and the metadata of its `perms` permutations, deleted.
+/// A program's imported files and the metadata of its permutations, deleted.
 void RemoveImportedProgram(const fs::path& from, const std::vector<fs::path>& files, u64 hash,
-                           u64 perms) {
+                           std::span<const size_t> perms) {
     std::error_code ec;
     for (const auto& file : files) {
         fs::remove(file, ec);
     }
-    for (u64 perm = 0; perm < perms; ++perm) {
+    for (const size_t perm : perms) {
         fs::remove(from / (Hex(HashCombine(hash, perm)) + ".meta"), ec);
     }
+}
+
+/// The permutation indices a program's staged files name (`<hash>_<index>.spv`): a cache import
+/// may hold only some of them (the game's own cache had the others), so they need not be 0..n-1.
+std::vector<size_t> ImportedPerms(u64 hash, const std::vector<fs::path>& files) {
+    std::vector<size_t> perms;
+    for (const auto& file : files) {
+        if (file.extension() != ".spv") {
+            continue;
+        }
+        const std::string stem = file.stem().string();
+        const size_t underscore = stem.rfind('_');
+        if (underscore != std::string::npos) {
+            perms.push_back(std::strtoull(stem.c_str() + underscore + 1, nullptr, 10));
+        }
+    }
+    std::ranges::sort(perms);
+    perms.erase(std::unique(perms.begin(), perms.end()), perms.end());
+    return perms;
 }
 
 /// Stages of renumbered permutations (AdoptImportedPermutation): a pipeline key rewritten to the
@@ -352,7 +416,20 @@ void PipelineCache::MergeShaderImport(bool at_start) {
         return;
     }
     state.frame = frame;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    // While the game still loads (no scene drawn), the cache is filled faster: a few extra
+    // milliseconds there are cheaper than the game translating programs the import is about to
+    // merge. In the level the old 2 ms keeps the GPU thread's frame time. Counted here, not from
+    // the pipeline-selection statistics (a frame with no pipeline missing never updates those).
+    static u32 draws_frame = ~0u;
+    static u64 draws_seen = 0, last_frame_draws = 0;
+    const u64 draws = BbStats::draws.load(std::memory_order_relaxed);
+    if (frame != draws_frame) {
+        last_frame_draws = draws - draws_seen;
+        draws_seen = draws;
+        draws_frame = frame;
+    }
+    const auto budget = std::chrono::milliseconds(last_frame_draws < 600 ? 16 : 2);
+    const auto deadline = std::chrono::steady_clock::now() + budget;
     const auto in_budget = [&] {
         return at_start || std::chrono::steady_clock::now() < deadline;
     };
@@ -398,9 +475,11 @@ void PipelineCache::MergeImportedProgram(ShaderImport& state, size_t index) {
     const fs::path dir = store.Directory(), from = dir / "import";
     std::error_code ec;
     const auto& [hash, files] = state.programs[index];
-    u64 perms = 0;
-    for (const auto& file : files) {
-        perms += file.extension() == ".spv" ? 1 : 0;
+    const auto perms = ImportedPerms(hash, files);
+    if (perms.empty()) {
+        RemoveImportedProgram(from, files, hash, std::span<const size_t>{});
+        ++state.skipped;
+        return;
     }
     if (program_cache.contains(hash)) {
         AdoptImportedProgram(state, hash, perms);
@@ -408,7 +487,13 @@ void PipelineCache::MergeImportedProgram(ShaderImport& state, size_t index) {
         ++state.skipped;
         return;
     }
-    if (fs::exists(dir / (Hex(hash) + "_0.spv"), ec)) {
+    // A cache import holds only the permutations it translated (the others were in the cache):
+    // every one of them in place means nothing is left to do.
+    bool all_cached = true;
+    for (const size_t perm : perms) {
+        all_cached &= fs::exists(dir / (Hex(hash) + "_" + std::to_string(perm) + ".spv"), ec);
+    }
+    if (all_cached) {
         RemoveImportedProgram(from, files, hash, perms);
         ++state.skipped;
         return;
@@ -417,8 +502,8 @@ void PipelineCache::MergeImportedProgram(ShaderImport& state, size_t index) {
         fs::rename(file, dir / file.filename(), ec);
     }
     const PipelineSelection saved = sel;
-    for (u64 perm = 0; perm < perms; ++perm) {
-        const std::string meta_name = Hex(HashCombine(hash, perm));
+    for (const size_t perm : perms) {
+        const std::string meta_name = Hex(HashCombine(hash, u64(perm)));
         fs::rename(from / (meta_name + ".meta"), dir / (meta_name + ".meta"), ec);
         std::vector<u8> meta;
         store.Load(BbCache::BlobType::ShaderMeta, meta_name, meta);
@@ -434,15 +519,16 @@ void PipelineCache::MergeImportedProgram(ShaderImport& state, size_t index) {
     ++state.merged;
 }
 
-void PipelineCache::AdoptImportedProgram(ShaderImport& state, u64 hash, u64 perms) {
+void PipelineCache::AdoptImportedProgram(ShaderImport& state, u64 hash,
+                                         std::span<const size_t> perms) {
     // Translated by the game meanwhile (its own permutation numbers): the import's permutations
     // join the game's, renumbered after them, and its pipelines with them (state.remap). They
     // used to be dropped: every permutation the game had not reached yet compiled when it did
     // (2026-10-27: copy shaders and post passes, ~30 compiles entering the level).
     const fs::path from = BbCache::BlobStore::Instance().Directory() / "import";
     std::unique_lock lk{programs_mutex};
-    for (u64 perm = 0; perm < perms; ++perm) {
-        const u64 perm_hash = HashCombine(hash, perm);
+    for (const size_t perm : perms) {
+        const u64 perm_hash = HashCombine(hash, u64(perm));
         const std::string name = fmt::format("{}_{}", Hex(hash), perm);
         auto meta = ReadImportFile(from / (Hex(perm_hash) + ".meta"));
         const auto bytes = ReadImportFile(from / (name + ".spv"));

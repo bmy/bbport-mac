@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <xxhash.h>
 
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
@@ -99,21 +100,57 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     const u32 bytes =
         info.pitch * info.size.height * info.size.depth * info.resources.layers * (info.num_bits / 8);
     ASSERT(bytes <= info.guest_size);
-    const auto copy_to = [&](vk::DeviceSize offset) {
-        return vk::BufferImageCopy{
+    // A linear image's smaller levels too, where its own layout puts them (as uploads read
+    // them): written back with level 0 alone, levels the GPU wrote came back stale after an
+    // eviction.
+    const u32 levels = !info.IsTiled() && info.skip_levels == 0 ? info.resources.levels : 1u;
+    u32 bytes_all = bytes;
+    for (u32 level = 1; level < levels; ++level) {
+        const auto& layout = info.mips_layout[level];
+        bytes_all = std::max(bytes_all, layout.offset + layout.size);
+    }
+    ASSERT(bytes_all <= info.guest_size);
+    const auto copies_to = [&](vk::DeviceSize offset) {
+        const auto aspect =
+            info.props.is_depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
+        boost::container::small_vector<vk::BufferImageCopy, 14> copies;
+        copies.push_back({
             .bufferOffset = offset,
             .bufferRowLength = info.pitch,
             .bufferImageHeight = info.size.height,
             .imageSubresource{
-                .aspectMask = info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
-                                                  : vk::ImageAspectFlagBits::eColor,
+                .aspectMask = aspect,
                 .mipLevel = 0,
                 .baseArrayLayer = 0,
                 .layerCount = info.resources.layers,
             },
             .imageOffset = {0, 0, 0},
             .imageExtent = {info.size.width, info.size.height, info.size.depth},
-        };
+        });
+        for (u32 level = 1; level < levels; ++level) {
+            const auto& layout = info.mips_layout[level];
+            if (layout.size == 0) {
+                break;
+            }
+            const u32 width = std::max(info.size.width >> level, 1u);
+            const u32 height = std::max(info.size.height >> level, 1u);
+            const u32 depth = info.props.is_volume ? std::max(info.size.depth >> level, 1u) : 1u;
+            copies.push_back({
+                .bufferOffset = offset + layout.offset,
+                .bufferRowLength = layout.pitch,
+                .bufferImageHeight = layout.height,
+                .imageSubresource{
+                    .aspectMask = aspect,
+                    .mipLevel = level,
+                    .baseArrayLayer = 0,
+                    .layerCount = info.resources.layers,
+                },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {layout.pitch ? std::min(layout.pitch, width) : width,
+                                layout.height ? std::min(layout.height, height) : height, depth},
+            });
+        }
+        return copies;
     };
 
     // The game's memory in place: the GPU copies the image there itself, in stream order (before
@@ -121,22 +158,32 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     // buffers bound over it read the image's data in order (issue #122: motion blur read a render
     // target as a buffer from a copy refreshed only once the CPU write-back landed, frames later).
     if (info.guest_address != 0) {
-        const auto [arena, offset] = buffer_cache.ObtainBuffer(info.guest_address, bytes, true);
-        auto copy = copy_to(offset);
-        runtime.DownloadImage(&image, arena, std::span{&copy, 1});
-        if (buffer_cache.IsInPlace(info.guest_address, bytes)) {
+        const auto [arena, offset] = buffer_cache.ObtainBuffer(info.guest_address, bytes_all, true);
+        const auto copies = copies_to(offset);
+        runtime.DownloadImage(&image, arena, copies);
+        if (buffer_cache.IsInPlace(info.guest_address, bytes_all)) {
             return;
         }
     }
-    const auto staging = runtime.GetStagingPool().Request(bytes, MemoryType::HostCached, 16, !sync);
-    auto copy = copy_to(staging.offset);
-    runtime.DownloadImage(&image, staging.buffer, std::span{&copy, 1});
-    const auto write_back = [this, address = info.guest_address, bytes](const auto& download) {
+    const auto staging =
+        runtime.GetStagingPool().Request(bytes_all, MemoryType::HostCached, 16, !sync);
+    const auto copies = copies_to(staging.offset);
+    runtime.DownloadImage(&image, staging.buffer, copies);
+    // Each level's own bytes: what lies between levels is not the image's.
+    boost::container::small_vector<std::pair<u32, u32>, 14> ranges{{0u, bytes}};
+    for (std::size_t i = 1; i < copies.size(); ++i) {
+        const auto& layout = info.mips_layout[copies[i].imageSubresource.mipLevel];
+        ranges.emplace_back(layout.offset, layout.size);
+    }
+    const auto write_back = [this, address = info.guest_address, ranges](const auto& download) {
         download.Invalidate();
-        BbFreeCheck::Check(address, bytes, download.mapped, BbFreeCheck::ImageDownload);
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(address), download.mapped,
-                                                  bytes);
-        buffer_cache.InvalidateMemory(address, bytes);
+        for (const auto [offset, size] : ranges) {
+            BbFreeCheck::Check(address + offset, size, download.mapped + offset,
+                               BbFreeCheck::ImageDownload);
+            Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(address + offset),
+                                                      download.mapped + offset, size);
+            buffer_cache.InvalidateMemory(address + offset, size);
+        }
     };
     if (sync) {
         scheduler.Finish();
@@ -147,6 +194,23 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
             runtime.GetStagingPool().FreeDeferred(staging);
         });
     }
+}
+
+bool TextureCache::KeepsGpuData(const Image& image, bool compare) {
+    if (image.SafeToDownload()) {
+        return true;
+    }
+    // Only a page it shares was written (MaybeCpuDirty alone): its bytes unchanged since then
+    // mean the GPU's data is still the newest. Freed unsaved, a render target lost its contents
+    // whenever the game wrote next to it. Without `compare` such an image counts as holding
+    // GPU data (kept, not hashed on every pass). The flag stays: its pages are not watched.
+    if (False(image.flags & ImageFlagBits::GpuModified) ||
+        (image.flags & ImageFlagBits::Dirty) != ImageFlagBits::MaybeCpuDirty) {
+        return false;
+    }
+    return !compare ||
+           XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
+                       image.info.guest_size) == image.maybe_dirty_hash;
 }
 
 void TextureCache::NoteVramShort() {
@@ -285,7 +349,7 @@ void TextureCache::GarbageCollectImages() {
             return true;
         }
         Image& image = slot_images[image_id];
-        const bool write_back = image.SafeToDownload();
+        const bool write_back = KeepsGpuData(image, pressured && !image.info.IsTiled());
         // Images that cannot go now (tiled GPU-written ones cannot be written back; GPU-written
         // ones only under pressure) neither use up the deletions nor stay first in line: the
         // oldest ten being such targets stopped the collector for good.

@@ -769,8 +769,14 @@ void Instance::CreateAllocator() {
         return VkDeviceSize(env ? std::max(1ul, std::strtoul(env, nullptr, 10)) : 64ul) << 20;
     }();
     vma_block_size = block_size;
+    // The driver's own heap budget (VK_EXT_memory_budget, enabled with the device) instead of
+    // VMA's 80 % estimate: a dedicated allocation could be moved to a host-visible memory type
+    // when the estimate was past while the driver still had room (2026-10-30).
+    const VmaAllocatorCreateFlags flags =
+        VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT |
+        (ext.memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
     const VmaAllocatorCreateInfo info{
-        .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+        .flags = flags,
         .physicalDevice = physical_device,
         .device = *device,
         .preferredLargeHeapBlockSize = block_size,
@@ -780,6 +786,9 @@ void Instance::CreateAllocator() {
         .vulkanApiVersion = TargetVulkanApiVersion,
     };
     Check<"create the memory allocator">(vk::Result(vmaCreateAllocator(&info, &allocator)));
+    if (ext.memory_budget) {
+        std::printf("GPU: VMA budget from the driver (VK_EXT_memory_budget)\n");
+    }
     stats_instance = this;
 }
 
@@ -813,6 +822,12 @@ void VmaDeviceBudget(u64& usage_bytes, u64& budget_bytes) {
             budget_bytes += budgets[heap].budget;
         }
     }
+}
+
+void Instance::SetCurrentFrameIndex(u32 frame_index) const {
+    // VMA queries the driver's budget here (once a frame) instead of VMA's estimate or one query
+    // per allocation. The frame index itself is only stored.
+    vmaSetCurrentFrameIndex(allocator, frame_index);
 }
 
 void Instance::ComputeMemoryBudget() {
@@ -1003,6 +1018,37 @@ void Instance::ReadFormats() {
                         vk::to_string(format.flags & ~FormatFeatures(format.vk_format)));
         }
     }
+}
+
+vk::ResultValue<vk::ImageFormatProperties2> Instance::GetImageFormatProperties(
+    vk::Format format, vk::ImageType type, vk::ImageTiling tiling, vk::ImageUsageFlags usage,
+    vk::ImageCreateFlags flags) const {
+    const ImageFormatKey key{format, type, tiling, usage, flags};
+    {
+        std::scoped_lock lock{image_format_mutex};
+        if (const auto it = image_format_cache.find(key); it != image_format_cache.end()) {
+            vk::ImageFormatProperties2 properties{};
+            properties.sType = vk::StructureType::eImageFormatProperties2;
+            properties.imageFormatProperties = it->second.properties;
+            return {it->second.result, std::move(properties)};
+        }
+    }
+    auto answer = physical_device.getImageFormatProperties2(vk::PhysicalDeviceImageFormatInfo2{
+        .format = format,
+        .type = type,
+        .tiling = tiling,
+        .usage = usage,
+        .flags = flags,
+    });
+    // A refusal is as stable as the answer; running out of memory or a lost device is not.
+    if (answer.result == vk::Result::eSuccess ||
+        answer.result == vk::Result::eErrorFormatNotSupported) {
+        const ImageFormatValue value{.result = answer.result,
+                                     .properties = answer.value.imageFormatProperties};
+        std::scoped_lock lock{image_format_mutex};
+        image_format_cache.try_emplace(key, value);
+    }
+    return answer;
 }
 
 vk::FormatFeatureFlags2 Instance::FormatFeatures(vk::Format format) const {

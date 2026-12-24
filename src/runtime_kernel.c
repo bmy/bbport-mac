@@ -7,6 +7,7 @@
 #include "runtime.h"
 #include "platform.h"
 #include "../gpu/shim/bb_env.h"
+#include "../gpu/bbgpu.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,6 +170,7 @@ static ABI int32_t get_pid(void) { return 1000; }
 static ABI int32_t yield(void) { sched_yield(); return 0; }
 static ABI __attribute__((noreturn)) void hard_exit(int status) {
     printf("Runtime: guest requested _exit(%d)\n",status);
+    bbgpu_save_pipeline_caches();
     runtime_report();
     fflush(stdout);
     _exit(status);

@@ -124,25 +124,29 @@ void FreeChunk(u64 phys, u64 size) {
 
 
 std::uint32_t FindHostType(std::uint32_t bits) {
-#ifdef __APPLE__
-    // bbport (macOS): unified memory: KosmicKrisp's one type is device-local too.
-    constexpr vk::MemoryPropertyFlags not_wanted{};
-#else
-    constexpr vk::MemoryPropertyFlags not_wanted = vk::MemoryPropertyFlagBits::eDeviceLocal;
-#endif
-    // Cached host memory first, then any host-visible type the import allows.
-    for (const bool cached : {true, false}) {
-        for (std::uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
-            const auto flags = memory_properties.memoryTypes[i].propertyFlags;
-            if (!(bits & (1u << i)) || !(flags & vk::MemoryPropertyFlagBits::eHostVisible) ||
-                (flags & not_wanted) || !TypeAllowed(flags) ||
-                (cached &&!(flags & vk::MemoryPropertyFlagBits::eHostCached))) {
-                continue;
-            }
-            return i;
-        }
+    // bbport (macOS): KosmicKrisp is an integrated GPU (RelaxedGuestTypes) whose one memory type
+    // is device-local, so the second pass takes it, cached first, as the Mac's own rule did.
+    const std::uint32_t type =
+        PickHostImportType(memory_properties, bits, RelaxedGuestTypes(), uncached);
+    if (type == ~0u) {
+        return type;
     }
-    return ~0u;
+    const auto flags = memory_properties.memoryTypes[type].propertyFlags;
+    if (!(flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+        return type;
+    }
+    // The second pass took an integrated GPU's system memory (#406): say once which type and why,
+    // so a log distinguishes it from the ordinary host import.
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 1) {
+        std::printf("Guest memory: host import in a DEVICE_LOCAL host-visible type %u (%s)%s\n",
+                    type,
+                    PreferDeviceLocalGuestType()
+                        ? "forced by BB_GUEST_TYPE_DEVICE_LOCAL"
+                        : "the integrated GPU's system memory (no ordinary host-visible type)",
+                    (flags & vk::MemoryPropertyFlagBits::eHostCached) ? ", cached" : "");
+    }
+    return type;
 }
 
 

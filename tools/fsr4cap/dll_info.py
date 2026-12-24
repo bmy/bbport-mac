@@ -20,6 +20,11 @@ import sys
 from pathlib import Path
 
 SUPPORTED_MODEL = "v07_fp8_no_scale"
+# FSR 4.1.2's own DLL uses its INT8 model on RDNA2 instead of the driver's (issue #408).
+FSR412_WARNING = ("FSR 4.1.2+ on RDNA2 uses its own INT8 model and does not query the driver's "
+                  "models; for driver-model captures use the 4.1.1.2740 upscaler DLL, or build "
+                  "4.1.2's models from this DLL itself (FSR SDK 2.4, BB_FSR412=1 / the launcher's "
+                  "FSR 4.1.2 models row)")
 # OptiScaler ships the FidelityFX API loader as amd_fidelityfx_dx12.dll (the same file).
 LOADER_NAMES = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_dx12.dll")
 FIXED_FILE_INFO = struct.pack("<I", 0xFEEF04BD)
@@ -113,6 +118,8 @@ def inspect(upscaler, loader=None):
         details["kind"] = "other_model"
         return (UNSUPPORTED, f"FSR {details['version']} with model {', '.join(sorted(found))}: "
                 f"bbport replays the FSR 4.1.x model ({SUPPORTED_MODEL}) only", details)
+    if version and version[:3] >= (4, 1, 2):
+        details["warning"] = FSR412_WARNING
     if version and version[:2] < (4, 1):
         # Pragmata's 4.0.3: the same model name, but its provider is only offered on RDNA4 (FP8).
         details["kind"] = "fsr4_0"
@@ -156,6 +163,8 @@ def main():
         print(f"Loader DLL: {details['loader']} (version {details.get('loader_version', '?')})")
     elif "loader" in details:
         print("It exports the FidelityFX API itself: no loader needed")
+    if details.get("warning"):
+        print(f"Warning: {details['warning']}")
     if problem:
         print(f"Not usable: {problem}", file=sys.stderr)
         return status

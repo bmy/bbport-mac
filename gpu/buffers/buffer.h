@@ -96,6 +96,11 @@ struct Buffer {
     [[nodiscard]] bool Valid() const noexcept {
         return buffer.buffer != VK_NULL_HANDLE;
     }
+    /// The allocation is in DEVICE_LOCAL memory (VRAM). Mirrors must be: one in system memory is
+    /// read over the same PCIe bus as the game's memory plus a copy (BufferCache: LayerNewMirror).
+    [[nodiscard]] bool IsDeviceLocal() const noexcept {
+        return device_local;
+    }
     [[nodiscard]] VAddr CpuAddr() const noexcept {
         return cpu_addr;
     }
@@ -122,6 +127,7 @@ struct Buffer {
     size_t size_bytes = 0;
     std::span<u8> mapped_data{};
     bool is_coherent{};
+    bool device_local{}; ///< the allocation's memory type has VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
     MemoryType mem_type{MemoryType::DeviceLocal};
     /// Bytes the allocation holds when more than size_bytes (a pooled mirror, BufferCache::LayerNewMirror).
     u64 alloc_bytes = 0;

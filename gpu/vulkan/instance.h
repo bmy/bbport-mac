@@ -97,21 +97,6 @@ public:
     u32 ApiVersion() const {
         return properties.apiVersion;
     }
-    /// AMD GCN 3/4 (GFX8: Polaris, Tonga, Fiji, Carrizo, Stoney): RADV puts the chip in the device
-    /// name ("... (RADV POLARIS10)"). The proprietary and PAL drivers name the card only.
-    bool IsAmdGfx8() const {
-        if (properties.vendorID != 0x1002) {
-            return false;
-        }
-        const std::string_view name{properties.deviceName.data()};
-        for (const std::string_view chip :
-             {"POLARIS", "TONGA", "FIJI", "ICELAND", "CARRIZO", "STONEY", "VEGAM"}) {
-            if (name.find(chip) != std::string_view::npos) {
-                return true;
-            }
-        }
-        return false;
-    }
     /// Unified memory: the GPU shares the system's memory (integrated GPUs, Steam Deck, ARM
     /// handhelds, Apple silicon). The game's memory is then read in place, without VRAM mirrors
     /// (docs/unified_memory.md). BB_UNIFIED_MEMORY=1/0 overrides the device type (a driver that
@@ -397,6 +382,9 @@ public:
     [[nodiscard]] u64 GetDeviceMemoryUsage() const;
     /// The driver's current budget of those heaps (other processes' use taken out).
     [[nodiscard]] u64 GetDeviceMemoryBudgetNow() const;
+    /// Once a frame: VMA refreshes the driver's budget there (VK_EXT_memory_budget), so allocation
+    /// checks see the current heap budget and not a stale or estimated one.
+    void SetCurrentFrameIndex(u32 frame_index) const;
     /// What the port plans to use at most (taken at startup).
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
         return total_memory_budget;
@@ -407,8 +395,41 @@ public:
     /// `format`, or a stand-in with the features when it lacks them.
     [[nodiscard]] vk::Format GetSupportedFormat(vk::Format format,
                                                 vk::FormatFeatureFlags2 flags) const;
+    /// vkGetPhysicalDeviceImageFormatProperties2 by its arguments: the driver call does not
+    /// return quickly and a format's answer does not change, while an image of one is made for
+    /// every guest surface (textures/image.cpp).
+    [[nodiscard]] vk::ResultValue<vk::ImageFormatProperties2> GetImageFormatProperties(
+        vk::Format format, vk::ImageType type, vk::ImageTiling tiling, vk::ImageUsageFlags usage,
+        vk::ImageCreateFlags flags) const;
 
 private:
+    struct ImageFormatKey {
+        vk::Format format;
+        vk::ImageType type;
+        vk::ImageTiling tiling;
+        vk::ImageUsageFlags usage;
+        vk::ImageCreateFlags flags;
+        bool operator==(const ImageFormatKey&) const = default;
+    };
+    struct ImageFormatKeyHash {
+        std::size_t operator()(const ImageFormatKey& key) const noexcept {
+            const auto mix = [](std::size_t hash, u32 value) {
+                return hash ^ (std::size_t(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2));
+            };
+            std::size_t hash = 0;
+            hash = mix(hash, u32(key.format));
+            hash = mix(hash, u32(key.type));
+            hash = mix(hash, u32(key.tiling));
+            hash = mix(hash, u32(static_cast<VkImageUsageFlags>(key.usage)));
+            hash = mix(hash, u32(static_cast<VkImageCreateFlags>(key.flags)));
+            return hash;
+        }
+    };
+    struct ImageFormatValue {
+        vk::Result result;
+        vk::ImageFormatProperties properties;
+    };
+
     Instance(const Frontend::WindowSystemInfo& window_info, s32 device_index, bool validation,
              bool crash_diagnostic);
     void PickPhysicalDevice(s32 device_index);
@@ -472,6 +493,9 @@ private:
 
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatFeatureFlags2> format_features;
+    mutable std::mutex image_format_mutex;
+    mutable std::unordered_map<ImageFormatKey, ImageFormatValue, ImageFormatKeyHash>
+        image_format_cache;
     std::vector<u32> counted_heaps; ///< the heaps of the usage and budget figures
     u64 total_memory_budget = 0;
 };

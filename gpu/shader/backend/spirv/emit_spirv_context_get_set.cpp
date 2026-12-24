@@ -53,7 +53,7 @@ static std::pair<Id, bool> OutputAttrComponentType(EmitContext& ctx, IR::Attribu
 
 /// The user data registers the shader reads are packed into the push data (uvec4s).
 Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
-    const u32 index = ctx.binding.user_data + ctx.info.ud_mask.Index(reg);
+    const u32 index = SlotAt(ctx.binding.user_data, ctx.info.ud_mask.Index(reg));
     const u32 half = PushData::UdRegsIndex + (index >> 2);
     const Id ud_ptr{ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1]),
                                       ctx.push_data_block, ctx.ConstU32(half),

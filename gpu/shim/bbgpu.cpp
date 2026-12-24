@@ -47,6 +47,7 @@
 #include "shader/ir/passes/srt.h"
 #include "render/rasterizer.h"
 #include "remote/bb_remote.h"
+#include "render/driver_pcache.h"
 #include "games/game_profile.h"
 
 extern "C" {
@@ -416,6 +417,8 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
             SDL_Delay(2);
         }
         LOG_INFO(Frontend, "Window closed by user");
+        // _Exit runs no destructors: the driver's pipeline cache is saved here.
+        bbgpu_save_pipeline_caches();
         std::fflush(stdout);
         std::_Exit(0);
     };
@@ -434,6 +437,10 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbGnm::RegisterLib(&resolver);
     BbVideoOut::RegisterLib(&resolver);
     return 0;
+}
+
+extern "C" void bbgpu_save_pipeline_caches(void) {
+    Vulkan::DriverPcache::SaveOnExit();
 }
 
 extern "C" void bbgpu_register_kernel(void) {
@@ -488,6 +495,15 @@ int* PS4_SYSV_ABI __Error() {
     return runtime_errno();
 }
 } // namespace Libraries::Kernel
+
+extern "C" void bbgpu_frame_counters(uint64_t* frames, uint64_t* draws) {
+    if (frames) {
+        *frames = BbStats::frame_number.load(std::memory_order_relaxed);
+    }
+    if (draws) {
+        *draws = BbStats::draws.load(std::memory_order_relaxed);
+    }
+}
 
 extern "C" int bbgpu_overlay_captures_input(void) {
     if (BbRemote::FrontActive()) {

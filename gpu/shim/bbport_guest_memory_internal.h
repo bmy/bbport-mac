@@ -7,6 +7,7 @@
 #pragma once
 
 #include "bbport_guest_memory.h"
+#include "bbport_guest_memory_type.h"
 #include "shim/bb_env.h"
 
 #include <array>
@@ -65,6 +66,15 @@ inline std::size_t chunk_count = 0;
 /// buffers by it: two chunks with one index bound one through the other).
 inline std::uint32_t next_index = 0;
 inline bool whole_only = false; // the driver's dma-buf maps at offset 0 only: a chunk per allocation
+/// This GPU is integrated (Vulkan's device type, BB_UNIFIED_MEMORY): its system memory is
+/// DEVICE_LOCAL (ANV's every type is), so the guest chunk type selection may take such a type.
+inline bool integrated = false;
+/// BB_GUEST_TYPE_DEVICE_LOCAL=1 (tests on APUs): allow the integrated type even when the device
+/// does not report itself integrated (Steam Deck, a driver that reports another type).
+bool RelaxedGuestTypes();
+/// BB_GUEST_TYPE_DEVICE_LOCAL=1 (tests on APUs): pick a DEVICE_LOCAL host-visible cached type
+/// even where a non-device-local one exists.
+bool PreferDeviceLocalGuestType();
 enum class Mode { DmaBuf, HostImport };
 inline Mode mode = Mode::DmaBuf;
 /// Host import of private memory, one view per direct allocation (runtime private regions): for

@@ -29,6 +29,9 @@
 #include <execinfo.h>
 #include <pthread.h>
 #include <sys/uio.h>
+#ifdef __linux__ /* bbport (macOS): prctl is Linux's */
+#include <sys/prctl.h>
+#endif
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -104,15 +107,18 @@ static void print_environment(void) {
 /* The game's code was compiled for the PS4's CPU (AMD Jaguar) and runs as it is: AVX, BMI1
  * (andn/bextr/blsr/tzcnt), MOVBE, LZCNT and POPCNT, thousands of each in eboot.bin. A CPU without
  * them stops at the first one with SIGILL (exit code 132, issue #26), and lzcnt/tzcnt even run as
- * bsr/bsf there, with other results. Said before the game starts; BB_SKIP_CPU_CHECK=1 skips it. */
+ * bsr/bsf there, with other results. Said before the game starts; BB_SKIP_CPU_CHECK=1 only skips
+ * the exit, so the SIGILL handler can name the missing instructions (#393). */
+static char cpu_missing[64];
 static void check_cpu(void) {
     const char *skip = bb_env("BB_SKIP_CPU_CHECK");
-    if (skip && !strcmp(skip, "1")) return;
 #ifdef __APPLE__
     /* bbport (macOS): Rosetta 2 runs AVX, BMI1, MOVBE and LZCNT but does not report them in
      * CPUID unless asked to (ROSETTA_ADVERTISE_AVX), so this check would always refuse. */
+    (void)skip;
     return;
 #endif
+    const int skipped = skip && !strcmp(skip, "1");
     unsigned a, b, c, d, leaf1_c = 0, leaf7_b = 0, ext1_c = 0;
     if (__get_cpuid(1, &a, &b, &c, &d)) leaf1_c = c;
     if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) leaf7_b = b;
@@ -128,17 +134,23 @@ static void check_cpu(void) {
         {(ext1_c & bit_LZCNT) != 0, "LZCNT"}, {(leaf1_c & bit_POPCNT) != 0, "POPCNT"},
         {(leaf1_c & bit_SSE4_2) != 0, "SSE4.2"},
     };
-    char missing[64] = "";
     for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
         if (features[i].present) continue;
-        if (missing[0]) strcat(missing, ", ");
-        strcat(missing, features[i].name);
+        if (cpu_missing[0]) strcat(cpu_missing, ", ");
+        strcat(cpu_missing, features[i].name);
     }
-    if (!missing[0]) return;
+    if (!cpu_missing[0]) return;
+    if (skipped) {
+        fprintf(stderr,
+                "WARNING: this CPU lacks %s. The game's code needs Haswell/Ryzen and will stop "
+                "with SIGILL (signal 4) at the first such instruction; BB_SKIP_CPU_CHECK=1 only "
+                "skips this check.\n", cpu_missing);
+        return;
+    }
     fprintf(stderr,
             "ERROR: this CPU lacks %s. Bloodborne's code was compiled for the PS4's CPU and uses "
             "these instructions directly: it needs an Intel Haswell (4th generation Core, 2013) or "
-            "newer, or an AMD Ryzen. BB_SKIP_CPU_CHECK=1 starts anyway.\n", missing);
+            "newer, or an AMD Ryzen. BB_SKIP_CPU_CHECK=1 starts anyway.\n", cpu_missing);
     exit(1);
 }
 static uint64_t read64(FILE *f) {
@@ -235,6 +247,29 @@ static void patch_guest_tls(const Segment *segments, uint64_t ns) {
     printf("Runtime: %" PRIu64 " guest thread pointer loads read TEB TLS slot %d\n",patched,bb_guest_tls_slot());
 }
 #endif
+/* BB_FAULT_WAIT=1 (PR #165 by AndiMajore): a fatal fault or a GPU-library assertion leaves the
+ * process alive, stopped in its handler, so a debugger can attach to the faulting thread with its
+ * registers and stack still there: bash tools/debug_attach.sh <pid>. Any process of this user may
+ * attach (PR_SET_PTRACER_ANY, set at startup). Exported (-rdynamic): libbbgpu.so calls it too.
+ * Linux only (gdb); on Windows it returns. bbport (macOS): returns too (no gdb, no notify-send). */
+void bb_fault_wait(const char *what) {
+#ifdef __linux__
+    const char *wait = getenv("BB_FAULT_WAIT");
+    if (!wait || strcmp(wait, "1")) return;
+    char line[256];
+    snprintf(line, sizeof(line), "bbport: %s; BB_FAULT_WAIT=1: the process stays alive for a debugger:"
+             " bash tools/debug_attach.sh %d\n", what, (int)getpid());
+    { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    if (fork() == 0) {
+        snprintf(line, sizeof(line), "%s. Waiting for a debugger: bash tools/debug_attach.sh %d", what, (int)getppid());
+        execlp("notify-send", "notify-send", "-u", "critical", "bbport stopped", line, (char *)NULL);
+        _exit(0);
+    }
+    for (;;) pause();
+#else
+    (void)what;
+#endif
+}
 static void fault(int sig, siginfo_t *info, void *context) {
     /* GPU page tracking (write-protected guest pages) is resolved first. */
     /* macOS reports protection faults on shared (pool) mappings as SIGBUS, Linux as SIGSEGV. */
@@ -263,6 +298,13 @@ static void fault(int sig, siginfo_t *info, void *context) {
     else
         snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    if (sig == SIGILL && cpu_missing[0]) {
+        /* #393: BB_SKIP_CPU_CHECK=1 let the game reach the first instruction this CPU lacks. */
+        snprintf(line, sizeof(line),
+                 "  this CPU lacks %s; the game's code needs Haswell/Ryzen (BB_SKIP_CPU_CHECK=1 "
+                 "skips only the startup check)\n", cpu_missing);
+        ssize_t written_=write(2, line, strlen(line)); (void)written_;
+    }
 #ifdef _WIN32
     {
         char mem[256];
@@ -330,6 +372,8 @@ static void fault(int sig, siginfo_t *info, void *context) {
             snprintf(line, sizeof(line), "  #%d %p\n", i, frames[i]);
         ssize_t written_=write(2, line, strlen(line)); (void)written_;
     }
+    snprintf(line, sizeof(line), "fault (signal %d)", sig);
+    bb_fault_wait(line);
     _exit(128 + sig);
 }
 static uintptr_t exe_base;
@@ -464,6 +508,12 @@ static int sfo_value(const char *path, const char *key, char *text, size_t text_
     }
     return 0;
 }
+/* The game's param.sfo: the update folder's copy when there is one (its version is the installed
+ * one), else the game folder's (issue #397). */
+static void game_sfo_path(const char *app0, char *out, size_t size) {
+    if (app0 && !runtime_file_host_path("/app0/sce_sys/param.sfo", out, size)) return;
+    snprintf(out, size, "%s/sce_sys/param.sfo", app0 ? app0 : ".");
+}
 static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t bytes) {
     for (uint64_t i = 0; i < count; ++i)
         if (address >= segments[i].address && bytes <= segments[i].size &&
@@ -557,25 +607,124 @@ static int probe_main(int argc, char **argv) {
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
 #endif
-    if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
+    /* --help and the argument count of every command: a mistyped command used to fall through
+     * to the game path. Based on SrShadowy/bloodborne_pc@49250fe by SrShadowy
+     * (GPL-2.0-or-later). */
+    if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
+        fprintf(stdout, "Usage: %s <boot.bin> [options] | <command> [args...]\n\n"
+                        "Game Execution:\n"
+                        "  %s <boot.bin> [options]\n"
+                        "    --app0 <dir>              Game files directory (e.g. CUSA03173)\n"
+                        "    --user <dir>              User saves and cache directory\n"
+                        "    --content-profile <file>  Content profile binary (content.bin)\n"
+                        "    --patches <file>          Runtime patch binary (patches.bin)\n"
+                        "    --timeout <seconds>       Exit after specified seconds\n"
+                        "    --cpu-only                Run without GPU translation\n"
+                        "    --strict-imports          Abort if any imports are missing\n\n"
+                        "Shader Tools & Recipes:\n"
+                        "  --export-shader-recipes <cache_dir> <game_dir> <out_recipes_bin>\n"
+                        "      Export recorded cache inputs into a portable shader recipe pack\n"
+                        "  --import-shaders <cache_dir> <recipes_bin> <game_dir> <params_hex> <positions_hex>\n"
+                        "      Precompile shader recipes in background for current GPU\n"
+                        "  --precompile <game_dir> [cache_dir]\n"
+                        "      Translate the game's recipes for this GPU now\n"
+                        "  --rebuild-shader-cache <cache_dir>\n"
+                        "      Recompile cached shaders against current binary version\n"
+                        "  --merge-shader-metas <cache_dir> <base_bin> <game_dir> <meta_dir> <out_bin> <work_dir> <threads>\n"
+                        "      Reconstruct and merge metadata into shader recipes\n"
+                        "  --predict-shaders-test <cache_dir> <game_dir> <recipes_bin> <dump_dir> <limit>\n"
+                        "      Run input prediction benchmark against game shaders\n"
+                        "  --merge-shader-packs <cache_dir> <base_bin> <theirs_bin> <game_dir> <out_bin> <work_dir> <threads>\n"
+                        "      Merge two shader recipe packs into one\n"
+                        "  --meta-reconstruct-test <cache_dir> <game_dir> <recipes_bin>\n"
+                        "      Verify metadata reconstruction against recipes\n"
+                        "  --vulkan-only\n"
+                        "      Quick Vulkan smoke test\n",
+                argv[0], argv[0]);
+        return (argc < 2) ? 1 : 0;
+    }
+
     /* Shader recipes (gpu/render/shader_rebuild.h): no game here, the guest's addresses stay free. */
-    if (argc == 5 && !strcmp(argv[1], "--export-shader-recipes"))
+    if (!strcmp(argv[1], "--vulkan-only")) {
+        if (argc != 2) {
+            fprintf(stderr, "Usage: %s --vulkan-only\n", argv[0]);
+            return 1;
+        }
+        return vulkan_smoke();
+    }
+    if (!strcmp(argv[1], "--export-shader-recipes")) {
+        if (argc != 5) {
+            fprintf(stderr, "Usage: %s --export-shader-recipes <cache_dir> <game_dir> <out_recipes_bin>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_export_shader_recipes(argv[2], argv[3], argv[4]);
-    if (argc == 7 && !strcmp(argv[1], "--import-shaders"))
+    }
+    if (!strcmp(argv[1], "--import-shaders")) {
+        if (argc != 7) {
+            fprintf(stderr, "Usage: %s --import-shaders <cache_dir> <recipes_bin> <game_dir> <motion_params_hex> <motion_positions_hex>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_import_shader_recipes(argv[2], argv[3], argv[4], strtoull(argv[5], NULL, 16),
                                            strtoull(argv[6], NULL, 16));
-    if (argc == 3 && !strcmp(argv[1], "--rebuild-shader-cache"))
+    }
+    if (!strcmp(argv[1], "--precompile")) {
+        if (argc != 3 && argc != 4) {
+            fprintf(stderr, "Usage: %s --precompile <game_dir> [cache_dir]\n", argv[0]);
+            return 1;
+        }
+        char cache[4096], serial[16] = "UNKNOWN", sfo[4096];
+        const char *user = getenv("BB_GPU_USER_DIR");
+        if (argc == 4) {
+            snprintf(cache, sizeof(cache), "%s", argv[3]);
+        } else {
+            snprintf(sfo, sizeof(sfo), "%s/sce_sys/param.sfo", argv[2]);
+            sfo_value(sfo, "TITLE_ID", serial, sizeof(serial), NULL);
+            snprintf(cache, sizeof(cache), "%s/cache/%s", user && *user ? user : "user", serial);
+        }
+        const char *pack = getenv("BB_SHADER_RECIPES");
+        return bbgpu_precompile(cache, pack && *pack ? pack : NULL, argv[2]);
+    }
+    if (!strcmp(argv[1], "--rebuild-shader-cache")) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s --rebuild-shader-cache <cache_dir>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_rebuild_shader_cache(argv[2]);
-    if (argc == 9 && !strcmp(argv[1], "--merge-shader-metas"))
+    }
+    if (!strcmp(argv[1], "--merge-shader-metas")) {
+        if (argc != 9) {
+            fprintf(stderr, "Usage: %s --merge-shader-metas <cache_dir> <base_recipes_bin> <game_dir> <meta_dir> <out_merged_bin> <work_dir> <threads>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_merge_shader_metas(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
+    }
 #ifndef _WIN32
-    if (argc == 7 && !strcmp(argv[1], "--predict-shaders-test"))
+    if (!strcmp(argv[1], "--predict-shaders-test")) {
+        if (argc != 7) {
+            fprintf(stderr, "Usage: %s --predict-shaders-test <cache_dir> <game_dir> <recipes_bin> <dump_dir> <limit>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_predict_shaders_test(argv[2], argv[3], argv[4], argv[5], atoi(argv[6]));
-    if (argc == 9 && !strcmp(argv[1], "--merge-shader-packs"))
+    }
+    if (!strcmp(argv[1], "--merge-shader-packs")) {
+        if (argc != 9) {
+            fprintf(stderr, "Usage: %s --merge-shader-packs <cache_dir> <base_recipes_bin> <theirs_recipes_bin> <game_dir> <out_merged_bin> <work_dir> <threads>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_merge_shader_packs(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], atoi(argv[8]));
-    if (argc == 5 && !strcmp(argv[1], "--meta-reconstruct-test"))
+    }
+    if (!strcmp(argv[1], "--meta-reconstruct-test")) {
+        if (argc != 5) {
+            fprintf(stderr, "Usage: %s --meta-reconstruct-test <cache_dir> <game_dir> <recipes_bin>\n", argv[0]);
+            return 1;
+        }
         return bbgpu_meta_reconstruct_test(argv[2], argv[3], argv[4]);
+    }
 #endif
+    if (argv[1][0] == '-') {
+        fprintf(stderr, "Unknown command: %s (run '%s --help' for usage)\n", argv[1], argv[0]);
+        return 1;
+    }
     print_environment();
     check_cpu();
     /* Before the guest's memory exists: the recorded shader inputs are mapped back at their
@@ -595,10 +744,6 @@ static int probe_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
     }
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--timeout seconds] | --vulkan-only\n", argv[0]);
-        return 1;
-    }
     if (content_profile) {
         FILE *profile=fopen(content_profile,"rb");
         unsigned char data[28];
@@ -615,7 +760,7 @@ static int probe_main(int argc, char **argv) {
     if (app0) {
         runtime_file_configure(app0, user_dir ? user_dir : "user");
         char sfo[4096], id[16]="";
-        snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
+        game_sfo_path(app0,sfo,sizeof(sfo));
         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
             runtime_savedata_configure(id);
         char serial[16]="", title[128]="", version[16]="";
@@ -630,6 +775,9 @@ static int probe_main(int argc, char **argv) {
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+#ifdef __linux__ /* bbport (macOS): no prctl; BB_FAULT_WAIT is Linux's */
+    { const char *w = getenv("BB_FAULT_WAIT"); if (w && !strcmp(w, "1")) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0); }
+#endif
     Dl_info self_info;
     if (dladdr((void *)probe_main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
 #ifndef _WIN32
@@ -743,7 +891,7 @@ static int probe_main(int argc, char **argv) {
     if (!cpu_only) {
         char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
-        snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
+        game_sfo_path(app0,sfo,sizeof(sfo));
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);

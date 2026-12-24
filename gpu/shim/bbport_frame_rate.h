@@ -14,10 +14,13 @@ void PatchImage(unsigned char* image, std::uint64_t size);
 /// Whether the hooks run the game's frame rate: the video out then shows a frame as soon as the
 /// game submits it (the game's own flip rate asks for 30 FPS).
 bool Unlocked();
-/// A frame rate limit while the game runs (30..480; 0: the launched mode and limit). The game's
-/// frame pacer waits for it itself. Lowers a running game to 30 FPS for what the unlocked rate
-/// breaks (the cinematic of Laurence, the optional boss: a hang above 30 FPS, as with the
-/// community 60 FPS patch).
+/// A frame rate limit while the game runs (30..480; 0: the launched mode and limit). It counts the
+/// frames shown: with frame generation the game's pacer runs at the limit over the frames generated
+/// per game frame. Lowers a running game to 30 FPS for what the unlocked rate breaks (the cinematic
+/// of Laurence, the optional boss: a hang above 30 FPS, as with the community 60 FPS patch).
 void SetLimit(int fps);
+/// Frames generated between the game's frames (0: frame generation off): the game's pacer rate
+/// becomes the output limit divided by this + 1. Called by the presenter as the provider changes.
+void SetGenerationFrames(int frames);
 int Limit();
 } // namespace BbFrameRate

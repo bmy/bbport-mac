@@ -23,6 +23,8 @@ class CommandProcessor;
 #include <mutex>
 #include <boost/icl/interval_set.hpp>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "buffers/buffer_cache.h"
@@ -49,6 +51,13 @@ namespace Vulkan {
 
 class GraphicsPipeline;
 class Runtime;
+
+namespace ShaderV2 {
+class Verifier;
+class RealVerifier;
+struct RealAttachment;
+struct RealBufferRange;
+} // namespace ShaderV2
 
 class Rasterizer {
 public:
@@ -319,6 +328,7 @@ public:
     void NoteFrameEndTask(u64 frame);
 
 private:
+    struct DrawBindingContext;
     /// After the display pass's draw: frame generation, preceded by the frame's own retirement.
     void RecordPendingFrameGeneration();
     void PrepareRenderState(const GraphicsPipeline* pipeline);
@@ -402,8 +412,32 @@ private:
     /// pass (`jitter_eligible`: not a full-screen pass).
     void NoteUpscalerDraw(const GraphicsPipeline* pipeline);
     void ScaleToTarget(const GraphicsPipeline* pipeline);
+    /// BB_SHADER_V2=verify: everything the same draw needs to be recorded again (a direct draw's
+    /// counts, or an indirect draw's argument buffers and selection parameters).
+    struct VerifyDraw {
+        bool indirect = false;
+        u32 num_indices = 0;
+        u32 num_instances = 0;
+        u32 first_vertex = 0;
+        u32 first_instance = 0;
+        vk::Buffer args{};
+        u64 args_offset = 0;
+        u32 stride = 0;
+        u32 max_count = 0;
+        vk::Buffer counts{};
+        u64 counts_offset = 0;
+        DrawIndirectParams params{};
+    };
     void BeginDraw(const GraphicsPipeline* pipeline, const RenderState& state, bool is_indexed,
-                   bool jitter_eligible);
+                   bool jitter_eligible, const VerifyDraw* verify = nullptr);
+    /// BB_SHADER_V2=verify: draws `pipeline`'s draw into two scratch targets, once with the old
+    /// pipeline and once with this one, and compares them after finishing the GPU.
+    void VerifyV2Draw(const GraphicsPipeline* pipeline, const RenderState& state, bool is_indexed,
+                      const VerifyDraw& draw);
+    /// BB_SHADER_V2=verify: runs the dispatch with the old pipeline on the same inputs (the
+    /// written buffers are snapshotted and put back), then with the v2 one, and compares the
+    /// outputs. True when the dispatch is done here: the caller records nothing more.
+    bool VerifyV2Dispatch(const ComputePipeline& pipeline, DrawBindingContext& ctx);
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                     bool is_indexed, u32 index_offset);
@@ -416,6 +450,7 @@ private:
         VAddr count; ///< the draw count, or 0 for max_count draws
         u32 stride;
         u32 max_count;
+        DrawIndirectParams params; ///< the selection's user-data offsets (verify's old pipeline)
     };
     /// Everything of an indirect draw after the pipeline selection (GPU thread or stage B).
     void DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
@@ -454,7 +489,7 @@ private:
                      Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data, u32& write_index);
     /// A buffer the translator adds (GDS, flattened user data, clip planes, page table, fault
-    /// buffer, LDS) / a guest V#, at buffer slot `slot`: into buffer_infos.
+    /// buffer, LDS) / a guest V#, at buffer slot `slot`: into draw_bindings.buffer_infos.
     void BindSpecialBuffer(const Shader::BufferResource& desc, const Shader::Info& stage, u32 slot,
                            u64 alignment);
     void BindGuestBuffer(const Shader::BufferResource& desc, const Gcn::Buffer& vsharp,
@@ -465,11 +500,32 @@ private:
     void BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                       bool on_helper = false);
+    /// One v2 stage: its flattened user data as a storage buffer and the Plan descriptors at
+    /// their slots (render/v2_bind_image.cpp).
+    void BindV2Descriptors(const Pipeline& pipeline, const Shader::Info& stage, u32 stage_index,
+                           std::span<const ShaderV2::DescriptorBinding> descriptors,
+                           Shader::Backend::Bindings& binding, Shader::PushData& push_data,
+                           bool& uses_dma, u32& write_index, const PreparedStage* prepared,
+                           DrawBindingContext& ctx);
     bool BindResources(const Pipeline* pipeline);
+    /// BB_V2_SET_SKIP: the flat user-data record of a v2 stage (a stream copy or its memo).
+    struct V2FlatBinding {
+        vk::Buffer buffer;
+        u64 offset;
+        u32 size;
+    };
+    [[nodiscard]] V2FlatBinding PrepareV2Flat(const Shader::Info& stage, u32 stage_index);
+    /// BB_V2_SET_SKIP: this v2 stage's binding is exactly the previous draw's.
+    [[nodiscard]] bool V2StageReusable(DrawBindingContext& ctx, const Pipeline& pipeline,
+                                       const Shader::Info& stage, u32 stage_index);
+    /// Re-appends that stage's descriptor infos/writes to the fresh context.
+    void V2ReplayStage(DrawBindingContext& ctx, const Shader::Info& stage, u32 stage_index,
+                       u32& write_index, bool& uses_dma);
     /// The layout transition of an image a shader reads (or writes, `is_storage`); true when
     /// it records a barrier.
     bool TransitSampled(VideoCore::Image& image, const VideoCore::TextureCache::ImageDesc& desc,
                         const VideoCore::Image::Binding& binding, bool is_storage);
+    static bool ForceAnisoWanted() noexcept;
     void ForceAnisotropy(Gcn::Sampler& sharp, bool is_depth) const;
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index);
@@ -517,7 +573,7 @@ private:
                            const PreparedDraw* prepared = nullptr);
     void BindIndexBuffer(u32 index_offset = 0);
     /// bbport: BindVertexBuffers/BindIndexBuffer in two halves: obtaining the buffers
-    /// (vertex_binds, index_bind) and recording the binds.
+    /// (draw_bindings.vertex_binds, draw_bindings.index_bind) and recording the binds.
     void ResolveVertexBuffers(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
     void EmitVertexBuffers();
     void ResolveIndexBuffer(u32 index_offset);
@@ -587,6 +643,9 @@ private:
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)
+    /// BB_SHADER_V2=verify (shader_v2_verify.h): the scratch targets, host copies and the
+    /// per-program comparison. Null unless the mode is on.
+    std::unique_ptr<ShaderV2::Verifier> v2_verify;
     std::unique_ptr<Vbao> vbao; // bbport: GT-VBAO in place of the game's SSAO (docs/vbao.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
@@ -596,28 +655,133 @@ private:
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
 
-    using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
-    std::array<RenderTargetInfo, Gcn::NUM_COLOR_BUFFERS> cb_descs;
-    std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
-    boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
-    boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
-    boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
-    struct BoundBuffer {
-        const VideoCore::Buffer* buffer;
-        u64 offset;
-        u32 size;
-        bool is_written;
+
+
+
+    struct ImageDescCacheEntry;
+    /// Everything one draw's (or dispatch's) resource preparation resolves: its targets, the
+    /// descriptor writes and the info arrays they point into, the buffers and images it marks as
+    /// bound, the push constants and the vertex/index inputs. BindResources fills it; the record
+    /// phase only reads it. One context is the current draw's; verify modes keep their own.
+    struct DrawBindingContext {
+        using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
+        std::array<RenderTargetInfo, Gcn::NUM_COLOR_BUFFERS> cb_descs;
+        std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
+        boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
+        boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS>
+            buffer_infos;
+        /// The guest constant tables a v2 module reads a V#'s stride from
+        /// (Shader::AbiV2::ConstantTableBinding(stage, SGPR)): separate from the buffers so the
+        /// old path's capacity is not shared with the v2 table ABI.
+        boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_USER_DATA_REGS>
+            constant_table_infos;
+        boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
+        struct BoundBuffer {
+            const VideoCore::Buffer* buffer;
+            u64 offset;
+            u32 size;
+            bool is_written;
+            VAddr guest = 0; ///< the game's address it binds (0: not the game's memory)
+        };
+        boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
+        /// BB_SHADER_V2=verify2: the sampled image, view and layout each path actually put into
+        /// its descriptor, in image_infos order (diagnostic; empty otherwise).
+        struct SampledView {
+            VideoCore::ImageId image_id;
+            vk::ImageView view;
+            vk::ImageLayout layout;
+            u32 is_target;
+            u32 is_bound;
+            u32 force_general;
+        };
+        std::vector<SampledView> sampled_views;
+        /// BB_SHADER_V2=verify2: the sampler each path bound for a descriptor, with the S# it was
+        /// built from and whether it was created as a depth-compare sampler.
+        struct SampledSampler {
+            vk::Sampler sampler;
+            std::array<u64, 2> sharp;
+            u32 binding;
+            bool depth;
+        };
+        std::vector<SampledSampler> sampled_samplers;
+        u32 set_write_index{};
+        Pipeline::DescriptorWrites set_writes;
+        Shader::PushData push_data;
+        // bbport: bindings point at their description instead of copying it (a hot spot): into
+        // image_desc_cache for memoized lookups (pinned for the current BindTextures call), else
+        // into image_desc_storage.
+        using ImageBindingInfo =
+            std::pair<VideoCore::ImageId, const VideoCore::TextureCache::ImageDesc*>;
+        boost::container::static_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
+        struct VertexBinds {
+            VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
+            VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
+            VertexInputs<vk::Buffer> host_buffers;
+            VertexInputs<vk::DeviceSize> host_offsets;
+            VertexInputs<vk::DeviceSize> host_sizes;
+            VertexInputs<vk::DeviceSize> host_strides;
+            u32 num_buffers = 0;
+        } vertex_binds;
+        struct IndexBind {
+            vk::Buffer handle;
+            u64 offset;
+            vk::IndexType type;
+        } index_bind{};
+        /// The direct draw whose vertex/index buffers BindResources may resolve early.
+        struct DrawInputs {
+            const GraphicsPipeline* pipeline;
+            const PreparedDraw* prepared;
+            u32 index_offset;
+            bool is_indexed;
+            bool pending;
+            bool resolved;
+        } draw_inputs{};
+        struct TextureTask {
+            struct Stage {
+                const Shader::Info* info;
+                const PreparedStage* prepared;
+                Shader::Backend::Bindings binding;
+                u32 write_index;
+            };
+            std::array<Stage, Shader::MaxStageTypes> stages;
+            u32 count = 0;
+            u32 completed = 0; ///< stages the helper bound; the rest are bound after the join
+            bool barrier = false;
+        } texture_task;
+        /// The memoized cache entry of each image binding (FindImage memo taken), else null.
+        boost::container::static_vector<ImageDescCacheEntry*, Shader::NUM_IMAGES>
+            image_binding_entries;
+        const PreparedDraw* bind_prepared = nullptr; ///< whose pipeline this Draw uses
+        float sampler_lod_bias = 0.0f;   ///< bbport: extra bias of this draw's samplers
+        bool pipeline_is_compute = false; ///< the bound pipeline of BindResources
+        bool attachment_feedback_loop{};
+        bool needs_barrier{};
+        /// BB_SHADER_V2=verify2: remember a bound sampler (`sharp`: the S# it was created from).
+        void NoteSampledSampler(vk::Sampler sampler, const Gcn::Sampler& sharp, u32 binding,
+                                bool depth) {
+            SampledSampler record{sampler, {}, binding, depth};
+            std::memcpy(record.sharp.data(), &sharp, sizeof(u64) * 2);
+            sampled_samplers.push_back(record);
+        }
+        /// BB_SHADER_V2=verify2: remember what a sampled descriptor points at.
+        void NoteSampledView(VideoCore::ImageId image_id, vk::ImageView view,
+                             vk::ImageLayout layout, const VideoCore::Image* image) {
+            sampled_views.push_back(
+                {image_id, view, layout, image != nullptr ? image->binding.is_target : 0u,
+                 image != nullptr ? image->binding.is_bound : 0u,
+                 image != nullptr ? image->binding.force_general : 0u});
+        }
     };
-    boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
+    DrawBindingContext draw_bindings;
+    /// The old and the v2 module pairs' bindings for a verify draw.
+    DrawBindingContext verify_old_bindings;
+    DrawBindingContext verify_v2_bindings;
+    DrawBindingContext verify2_old_bindings; ///< verify2's replay of one draw
+    std::mutex verify2_old_mutex;
+    std::unordered_map<const GraphicsPipeline*, const GraphicsPipeline*> verify2_old_graphics;
+    std::unordered_map<const ComputePipeline*, const ComputePipeline*> verify2_old_compute;
+    bool verify2_old_failed_logged = false;
 
-    u32 set_write_index{};
-    Pipeline::DescriptorWrites set_writes;
-    Shader::PushData push_data;
-
-    // bbport: bindings point at their description instead of copying it (a hot spot): into
-    // image_desc_cache for memoized lookups (pinned for the current BindTextures call), else
-    // into image_desc_storage.
-    using ImageBindingInfo = std::pair<VideoCore::ImageId, const VideoCore::TextureCache::ImageDesc*>;
     // bbport: texture descriptions depend only on the T# and three resource flags; building
     // them (mip layout sizes) for every binding of every draw was a hot spot.
     /// What a lookup and a memoized binding read comes first (two cache lines); the two image
@@ -654,8 +818,8 @@ private:
         VideoCore::TextureCache::ImageDesc desc;
     };
     std::array<TargetMemo, 64> target_memo{};
-    // bbport: consecutive draws mostly keep their targets; the slot's description (cb_descs,
-    // db_desc) is then still the right one and is neither looked up nor copied.
+    // bbport: consecutive draws mostly keep their targets; the slot's description (draw_bindings.cb_descs,
+    // draw_bindings.db_desc) is then still the right one and is neither looked up nor copied.
     struct LastTarget {
         std::array<u8, 256> key{};
         u32 key_size = 0;
@@ -667,8 +831,6 @@ private:
     VideoCore::ImageId FindTargetMemoized(VideoCore::TextureCache::ImageDesc& desc,
                                           LastTarget& last, auto&& make_desc,
                                           const Parts&... parts);
-    /// The prepared draw whose pipeline the current Draw uses (its sharps are valid), or null.
-    const PreparedDraw* bind_prepared = nullptr;
     /// `hash` is ImageDescHash(sharp, res), computed by a draw-preparation worker or here.
     ImageDescCacheEntry& CachedImageDescEntry(const Gcn::Image& sharp,
                                               const Shader::ImageResource& res, u64 hash);
@@ -680,52 +842,13 @@ private:
                                                               const Shader::ImageResource& res) {
         return CachedImageDescEntry(sharp, res).desc;
     }
-    boost::container::static_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
-    struct VertexBinds {
-        VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
-        VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
-        VertexInputs<vk::Buffer> host_buffers;
-        VertexInputs<vk::DeviceSize> host_offsets;
-        VertexInputs<vk::DeviceSize> host_sizes;
-        VertexInputs<vk::DeviceSize> host_strides;
-        u32 num_buffers = 0;
-    } vertex_binds;
-    struct IndexBind {
-        vk::Buffer handle;
-        u64 offset;
-        vk::IndexType type;
-    } index_bind{};
-    /// The direct draw whose vertex/index buffers BindResources may resolve early.
-    struct DrawInputs {
-        const GraphicsPipeline* pipeline;
-        const PreparedDraw* prepared;
-        u32 index_offset;
-        bool is_indexed;
-        bool pending;
-        bool resolved;
-    } draw_inputs{};
     // bbport: textures of a draw bound on the helper thread while this thread binds buffers.
     static bool BindHelperWanted();
     BindHelper bind_helper{BindHelperWanted()};
-    struct TextureTask {
-        struct Stage {
-            const Shader::Info* info;
-            const PreparedStage* prepared;
-            Shader::Backend::Bindings binding;
-            u32 write_index;
-        };
-        std::array<Stage, Shader::MaxStageTypes> stages;
-        u32 count = 0;
-        u32 completed = 0; ///< stages the helper bound; the rest are bound after the join
-        bool barrier = false;
-    } texture_task;
     /// Draws whose textures the helper bound completely, partly or not at all (BB_FRAME_STATS).
     u64 helper_full = 0, helper_partial = 0, helper_serial = 0;
     /// The memoized cache entry of each image binding (FindImage memo taken), else null.
-    boost::container::static_vector<ImageDescCacheEntry*, Shader::NUM_IMAGES> image_binding_entries;
     bool fault_process_pending{};
-    bool attachment_feedback_loop{};
-    bool needs_barrier{};
     // bbport: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).
     static inline thread_local const Gcn::Regs* stage_regs = nullptr;
@@ -902,8 +1025,6 @@ private:
     u64 constram_gpu_waits = 0;       ///< statistics: dumps that waited for the GPU (WaitForInPlaceReads)
     u64 constram_gpu_wait_cycles = 0;
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
-    float sampler_lod_bias = 0.0f; ///< bbport: extra bias of this draw's samplers
-    bool pipeline_is_compute = false; ///< bbport: the bound pipeline of BindResources
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
     bool PendingWriteOverlaps(VAddr address, u64 size);
     /// Stage B: the ring bindings of the stages of the packet being recorded.
@@ -931,6 +1052,38 @@ private:
         }
         return nullptr;
     }
+    /// The same, for the v2 binder: it rebuilds a V# from user data, so it knows the guest range
+    /// the old path's buffer index would name, not that index. The copied size can differ from
+    /// the V# the module reads (the ring holds at least the clamped range from the address).
+    const RingBinding* FindRingBinding(const Shader::Info& stage, VAddr address) const {
+        for (u32 i = 0; i < num_ring_stages; ++i) {
+            if (ring_stages[i].info != &stage) {
+                continue;
+            }
+            for (u32 j = 0; j < ring_stages[i].count; ++j) {
+                const auto& binding = ring_stages[i].bindings[j];
+                if (binding.address == address) {
+                    return binding.offset >= RingNotCopied ? nullptr : &binding;
+                }
+            }
+            return nullptr;
+        }
+        return nullptr;
+    }
+    /// The v2 binder's storage buffer arm (render/v2_bind_buffer.cpp): a read-only V# of the
+    /// plan, bound from the constant-ring copy or the BufferCache like the old path.
+    void BindV2Buffer(const Pipeline& pipeline, const Shader::Info& stage,
+                      std::span<const u32> flat, const ShaderV2::DescriptorBinding& resource,
+                      u32& set_write_index, const PreparedStage* prepared,
+                      DrawBindingContext& ctx);
+    /// The compute slice's V# and GDS arms (render/v2_bind_compute.cpp): a dispatch's V# may be
+    /// written, so it follows the old compute path's write tracking rather than the draw binder.
+    void BindV2ComputeBuffer(const Shader::Info& stage, std::span<const u32> flat,
+                             const ShaderV2::DescriptorBinding& resource, u32& set_write_index,
+                             DrawBindingContext& ctx);
+    void BindV2GdsBuffer(const ShaderV2::DescriptorBinding& resource, u32& set_write_index,
+                         DrawBindingContext& ctx);
+    DrawIndirectParams indirect_params{};
     std::unique_ptr<ConstantRing> constant_ring;
     std::unique_ptr<class OcclusionQueries> occlusion;
     std::unique_ptr<class ButtonPrompts> prompts; ///< bbport: the key guide icons for the device in use

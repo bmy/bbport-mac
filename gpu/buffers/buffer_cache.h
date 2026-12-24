@@ -35,6 +35,7 @@ class DirtyTracker;
 #include "buffers/buffer.h"
 #include "buffers/fault_buffer.h"
 #include "buffers/range_set.h"
+#include "buffers/vram_budget.h"
 #include "vulkan/timeline.h"
 
 
@@ -239,6 +240,12 @@ public:
     }
     /// Whether the range is bound to the game's own memory (no uploads, tracking or readbacks).
     [[nodiscard]] bool IsInPlace(VAddr addr, u64 size) const;
+    /// Changes whenever the residency or layer mapping behind a bound range changes. A memo of
+    /// what ObtainBuffer returned for a read-only range stays valid while this and
+    /// BbMem::cpu_change_epoch hold (the same pair the layer's binding memo uses).
+    [[nodiscard]] u64 BindingGeneration() const noexcept {
+        return ResidencyGeneration() + layer_generation;
+    }
     /// bbport: [addr, addr + size) gets data through a path
     /// the GPU side hears of (file reads, the game's resource loaders, DMA): its blocks may then
     /// keep a VRAM copy (any thread).
@@ -294,6 +301,11 @@ public:
     static int LayerGpuWritesMode();
     bool LayerGpuWriteToVram(VAddr address, u64 size);
     bool LayerInImage(VAddr address, u64 size);
+    /// [start, end) lies whole in images the GPU wrote and nothing changed since: the GPU's data
+    /// (render targets aliased in the game's memory pools), known like GPU-written bytes.
+    /// Based on CharlExMachina/pera-bloodborne@d005b1e4 by Carlos Eduardo Pérez Villanueva
+    /// (GPL-2.0-or-later), own option default off until A/B.
+    bool LayerImageBytes(VAddr start, VAddr end);
     /// A paged binding (Shader::IsPagedBuffer): the record its shader reads ({address, size,
     /// trash address}, see EmitContext::PagedPointer), with page table entries for the range.
     std::pair<const Buffer*, u64> LayerPagedRecord(VAddr address, u64 size, bool is_written);
@@ -638,6 +650,15 @@ private:
     /// Whether a new mirror of `bytes` fits in what the GPU has left (our device memory live now,
     /// not the driver's once-a-second reading): else the run waits, read in place meanwhile.
     bool LayerRoomFor(u64 bytes);
+    /// No mirror allocations until this frame after one found no room (all promotion paths).
+    VramBudget::MirrorRetry layer_mirror_retry;
+    /// Largest a mirror may grow to: BB_MIRROR_MAX_MB or VramBudget::MirrorMaxBytes (0: no cap).
+    u64 LayerMaxMirrorBytes();
+    /// A pooled mirror of `bytes`' size class is available, so no driver allocation is needed.
+    bool LayerPooledFor(u64 bytes) const;
+    /// Mirrors that somehow were made outside DEVICE_LOCAL: moved back in place and retired
+    /// (LayerMaintain; mirrors are VRAM-only by construction, this catches old/other paths).
+    void LayerRetireSystemMirrors();
     /// A retired mirror the GPU is done with: kept for LayerNewMirror (BB_MIRROR_POOL_MB) or freed.
     void LayerReleaseMirror(std::unique_ptr<Buffer> mirror);
     /// Pool memory over `keep` bytes, and entries older than a minute, freed (oldest first).

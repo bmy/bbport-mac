@@ -186,8 +186,18 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
         }
         return vk::detail::DynamicLoader();
     }();
-#else
+#elif defined(_WIN32)
     static vk::detail::DynamicLoader loader;
+#else
+    // The loader the executable links, by soname: a second libvulkan is in the process already
+    // (ffmpeg's libavcodec links the dev name "libvulkan.so", resolved to another build from its
+    // RUNPATH), and the two interpose each other's symbols. DynamicLoader's default name,
+    // "libvulkan.so", took that second loader's vkGetInstanceProcAddr while vkCreateInstance came
+    // from the first: an instance of one has no VK_KHR_wayland_surface functions under the other's
+    // lookups, and the call jumped to 0 (SIGSEGV under Wayland; X11 worked only because
+    // vkCreateXlibSurfaceKHR came back non-null). "libvulkan.so.1" is the loader already loaded
+    // under that soname, whose symbols are the ones ELF resolution uses.
+    static vk::detail::DynamicLoader loader{"libvulkan.so.1"};
 #endif
     VULKAN_HPP_DEFAULT_DISPATCHER.init(
         loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
@@ -287,12 +297,20 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& w
     }
 #else
     if (info.type == Frontend::WindowSystemType::X11) {
+        // The surface function must have loaded with the instance's extensions (CreateInstance
+        // pairs the instance with one loader): say so, instead of a jump to null.
+        ASSERT_MSG(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateXlibSurfaceKHR,
+                   "vkCreateXlibSurfaceKHR did not load for this instance (VK_KHR_xlib_surface "
+                   "absent or two Vulkan loaders in the process?)");
         const vk::XlibSurfaceCreateInfoKHR create_info{
             .dpy = static_cast<Display*>(info.display_connection),
             .window = reinterpret_cast<Window>(info.render_surface),
         };
         result = instance.createXlibSurfaceKHR(&create_info, nullptr, &surface);
     } else if (info.type == Frontend::WindowSystemType::Wayland) {
+        ASSERT_MSG(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateWaylandSurfaceKHR,
+                   "vkCreateWaylandSurfaceKHR did not load for this instance "
+                   "(VK_KHR_wayland_surface absent or two Vulkan loaders in the process?)");
         const vk::WaylandSurfaceCreateInfoKHR create_info{
             .display = static_cast<wl_display*>(info.display_connection),
             .surface = static_cast<wl_surface*>(info.render_surface),

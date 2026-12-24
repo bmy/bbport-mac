@@ -77,6 +77,9 @@ bool ResidencyChunks() {
 
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
                                  bool in_place) {
+    if (!arena) {
+        return; // d390bb2: GetArena refused the range; the binding takes the fallback
+    }
     BB_SECTION(EnsureResident);
     NoteUse(first_block << block_shift, (last_block - first_block + 1) << block_shift);
     if (maintained_epoch != packet_epoch) {
@@ -540,13 +543,19 @@ void BufferCache::EvictVramBlock(u64 block) {
 
 void BufferCache::ProcessIdleBlocks() {
     const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
-    if (now == idle_scan_second || VramIdleSeconds() == 0) {
+    if (now == idle_scan_second) {
         return;
     }
     idle_scan_second = now;
+    // The layer's maintenance (stats, mirror pool, compaction, the sweep of any mirror outside
+    // DEVICE_LOCAL) is not idle handling: it runs with BB_VRAM_IDLE_SECONDS=0 too. LayerProcessIdle
+    // itself returns at 0, so no copies go back in place.
     if (LayerMode()) {
         LayerMaintain();
         LayerProcessIdle();
+        return;
+    }
+    if (VramIdleSeconds() == 0) {
         return;
     }
     // Blocks in VRAM whose 2 MiB were not bound for the idle time go back in place

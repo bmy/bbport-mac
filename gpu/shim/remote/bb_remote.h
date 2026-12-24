@@ -129,6 +129,8 @@ void RequestRestart();
 /// The settings menu's effects (bit e: effects[e]) and frame rate limit, for the game's code.
 void GameEffects(u64 mask);
 void FrameLimit(int fps);
+/// Frame generation's frames per game frame, for the frame pacer's hooks (SetGenerationFrames).
+void GenerationFrames(int frames);
 /// The output's aspect ratio for the game's camera and HUD hooks (BbGuestHooks::SetDisplayAspect).
 void DisplayAspect(float aspect);
 /// The window's monitor in pixels, for the game's System menu ("Auto" follows it).

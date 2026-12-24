@@ -153,8 +153,13 @@ int main() {
     assert(ClassifyBuffer(96) == BufferRole::SmallSkeleton &&
            ClassifyBuffer(384) == BufferRole::SmallSkeleton);
     assert(ClassifyBuffer(656) == BufferRole::Skeleton && ClassifyBuffer(64) == BufferRole::Other);
+#ifdef __APPLE__ // bbport: large palettes are skeletons by default on macOS only (BB_MOTION_LARGE)
     assert(ClassifyBuffer(49152) == BufferRole::LargeSkeleton &&
            ClassifyBuffer(24576) == BufferRole::LargeSkeleton && ClassifyBuffer(20000) == BufferRole::Other);
+#else
+    assert(ClassifyBuffer(49152) == BufferRole::Other && ClassifyBuffer(24576) == BufferRole::Other &&
+           ClassifyBuffer(20000) == BufferRole::Other);
+#endif
 
     // Index ranges: reused between full scans, rescanned every Revalidate frames, trimmed.
     IndexRangeCache ranges;

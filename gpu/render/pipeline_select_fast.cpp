@@ -11,6 +11,9 @@
 
 #include "cp/command_processor.h"
 #include "render/pipeline_cache.h"
+#ifdef __APPLE__
+#include "render/gcn_to_vk.h" // bbport (macOS): the vertex formats
+#endif
 #include "shader/backend/bindings.h"
 #include "shim/bb_env.h"
 #include "shader/frontend/fetch_shader.h"
@@ -89,6 +92,32 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                                                   fetch_data)) {
             return forget();
         }
+#ifdef __APPLE__
+        // bbport (macOS): without dynamic vertex input (KosmicKrisp) the pipeline is specialized
+        // on the attribute formats (RefreshGraphicsKey), which the register hash and Matches()
+        // do not see: a V# switching between two formats of one class would keep the old static
+        // vertex input. The formats are compared as the key makes them.
+        reason = 5;
+        if (vertex && fetch_data && !instance.IsVertexInputDynamicState()) {
+            const auto& formats = r.pipeline->GetGraphicsKey().vertex_buffer_formats;
+            u32 vertex_binding = 0;
+            for (const auto& attrib : fetch_data->attributes) {
+                if (vertex_binding >= MaxVertexBufferCount) {
+                    return forget();
+                }
+                const auto& buffer = attrib.GetSharp(info);
+                vk::Format format =
+                    GcnToVk::TrySurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+                if (format == vk::Format::eUndefined &&
+                    buffer.GetDataFmt() != Gcn::DataFormat::FormatInvalid) {
+                    format = vk::Format::eR32G32B32A32Sfloat; // as RefreshGraphicsKey
+                }
+                if (formats[vertex_binding++] != format) {
+                    return forget();
+                }
+            }
+        }
+#endif
         info.AddBindings(binding);
         program.last_used = s.perm;
         if (vertex) {

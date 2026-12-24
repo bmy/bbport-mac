@@ -62,8 +62,16 @@ u64 MaxBytes() {
 }
 
 std::filesystem::path CachePath() {
+#if defined(__APPLE__) && !defined(__x86_64__)
+    // bbport (macOS): the native GPU process's driver (arm64) next to its shader cache
+    // (<serial>-arm64), so the in-process x86-64 driver's cache is not replaced by it.
+    return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
+           std::filesystem::path{std::string{Common::ElfInfo::Instance().GameSerial()} + "-arm64"} /
+           "driver.pcache";
+#else
     return Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
            std::filesystem::path{Common::ElfInfo::Instance().GameSerial()} / "driver.pcache";
+#endif
 }
 
 u32 ReadU32(const u8* data) {

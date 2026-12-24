@@ -450,6 +450,9 @@ void Handle(const Message& message, auto&& reply) {
     case MsgFrameLimit:
         BbFrameRate::SetLimit(int(std::min<u64>(Payload<ValueArgs>(message).value, 1000)));
         break;
+    case MsgGenerationFrames:
+        BbFrameRate::SetGenerationFrames(int(std::min<u64>(Payload<ValueArgs>(message).value, 3)));
+        break;
     case MsgDisplayAspect: {
         // SetDisplayAspect takes only 0.5..8 as another aspect ratio (else the game's 16:9).
         const u32 bits = u32(Payload<ValueArgs>(message).value);

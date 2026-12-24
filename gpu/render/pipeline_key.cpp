@@ -732,7 +732,14 @@ bool PipelineCache::RefreshComputeKey() {
     // BB_SHADER_V2=on: the dispatch's program through the v2 translator, when the plan's resources
     // are the ones the compute binder rebuilds from the dispatch's user data. A refusal leaves the
     // old selection (and its key) as it was.
+#ifdef __APPLE__
+    // bbport (macOS): size_t is unsigned long there and u64 unsigned long long (both 64-bit).
+    u64 v2_key = compute_key.value;
+    ShaderV2Compute::TryStage(sel, cs, cs_params.code, instance, v2_key);
+    compute_key.value = static_cast<size_t>(v2_key);
+#else
     ShaderV2Compute::TryStage(sel, cs, cs_params.code, instance, compute_key.value);
+#endif
     return true;
 }
 

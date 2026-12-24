@@ -225,7 +225,8 @@ jobs:
           token=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
           echo "::stop-commands::$token"
           for log in out/gpu-errors.txt out/loader-build.log out/gpu-arm64-errors.txt \
-                     out/gpu-arm64-configure.log deps-x86_64/setup.log deps-arm64/setup.log; do
+                     out/gpu-arm64-configure.log deps-x86_64/setup.log deps-arm64/setup.log \
+                     out/gpu-build.log out/gpu-arm64-build.log; do
             [[ -f $log ]] && { echo "=== $log"; tail -150 "$log"; }
           done
           for deps in deps-x86_64 deps-arm64; do
